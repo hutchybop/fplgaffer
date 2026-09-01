@@ -173,6 +173,7 @@ def run_analysis(mode, team_id=None, num_replacements=4, team_cost=100):
     AI_PROMPT = ""
     ai_response = ""
     ai_error = None
+    ai_model_label = get_ai_model_label(API_KEY)
 
     try:
         if mode == "transfer":
@@ -259,6 +260,8 @@ def run_analysis(mode, team_id=None, num_replacements=4, team_cost=100):
         ai_error = str(e)
         ai_response = f"AI Error: {ai_error}"
     finally:
+        if ai_response and not ai_response.startswith("AI Model:"):
+            ai_response = f"AI Model: {ai_model_label}\n{ai_response}"
         if ai_response:
             print(ai_response)
         sys.stdout = original_stdout
@@ -323,6 +326,13 @@ def _compact_transfer_player(player):
         "status": player.get("status"),
         "news": player.get("news"),
     }
+
+
+def get_ai_model_label(api_key_available):
+    if not api_key_available:
+        return "disabled (no API key)"
+    model = (constants.AI_MODEL or "").strip()
+    return model if model else "unconfigured"
 
 
 def process_transfers(bank, sorted_players, sorted_current, num_replacements):
