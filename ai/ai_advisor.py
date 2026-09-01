@@ -44,29 +44,32 @@ def ai_fpl_helper(prompt, SYSTEM_PROMPT, client, API_KEY):
             return "AI Error: No available client."
 
         raw = ""
+        model = (constants.AI_MODEL or "").strip()
+        if not model:
+            return "AI Error: AI_MODEL is not configured in .env."
+
         model_name = (constants.AI_MODEL or "").lower()
 
         # Zen GPT models are served via /responses endpoint.
         if model_name.startswith("gpt-"):
-            try:
-                resp = client.responses.create(
-                    model=constants.AI_MODEL,
-                    input=messages,
-                    temperature=0.3,
-                    max_output_tokens=600,
-                )
-                raw = _extract_responses_text(resp)
-            except Exception:
-                raw = ""
-
-        if not raw:
+            resp = client.responses.create(
+                model=model,
+                input=messages,
+                temperature=0.3,
+                max_output_tokens=600,
+            )
+            raw = _extract_responses_text(resp)
+        else:
             resp = client.chat.completions.create(
-                model=constants.AI_MODEL,
+                model=model,
                 messages=messages,
                 temperature=0.3,
                 max_tokens=600,
             )
             raw = (resp.choices[0].message.content or "").strip()
+
+        if not raw:
+            return "AI Error: Empty response from AI provider."
     except Exception as e:
         return f"AI Error: {e}\nDo you have VPN on..."
 

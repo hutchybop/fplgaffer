@@ -18,7 +18,7 @@ TEAM_ID = os.getenv("FPL_TEAM_ID")
 # --- AI setup ---
 ZEN_API_KEY = os.getenv("ZEN_API_KEY")
 AI_BASE_URL = "https://opencode.ai/zen/v1"
-AI_MODEL = os.getenv("AI_MODEL")
+AI_MODEL = os.getenv("AI_MODEL", "gpt-5.4")
 AI_PROMPT = ""
 WILDCARD_MIN_SPEND_GAP = 2.0
 WILDCARD_POOL_GKP = 10

@@ -176,7 +176,12 @@ def run_analysis(mode, team_id=None, num_replacements=4, team_cost=100):
 
     try:
         if mode == "transfer":
-            AI_PROMPT = process_transfers(bank, sorted_players, sorted_current)
+            AI_PROMPT = process_transfers(
+                bank,
+                sorted_players,
+                sorted_current,
+                num_replacements,
+            )
             transfer_prompt = ai_prompt.ai_transfer_prompt()
             ai_response = ai_advisor.ai_fpl_helper(
                 AI_PROMPT, transfer_prompt, client, API_KEY
@@ -297,17 +302,50 @@ def inject_next_deadline():
         return data
 
 
-def process_transfers(bank, sorted_players, sorted_current):
+def _compact_transfer_player(player):
+    """Return a reduced player payload for transfer AI analysis."""
+    return {
+        "id": player.get("id"),
+        "web_name": player.get("web_name"),
+        "team_name": player.get("team_name"),
+        "pos": player.get("pos"),
+        "now_cost(m)": player.get("now_cost(m)"),
+        "rating": player.get("rating"),
+        "form": player.get("form"),
+        "ep_next": player.get("ep_next"),
+        "minutes": player.get("minutes"),
+        "total_points": player.get("total_points"),
+        "expected_goals": player.get("expected_goals"),
+        "expected_assists": player.get("expected_assists"),
+        "expected_goal_involvements": player.get("expected_goal_involvements"),
+        "team_fix_dif": player.get("team_fix_dif"),
+        "chance_of_playing_next_round": player.get("chance_of_playing_next_round"),
+        "status": player.get("status"),
+        "news": player.get("news"),
+    }
+
+
+def process_transfers(bank, sorted_players, sorted_current, num_replacements):
     """Process transfer mode and return AI prompt"""
-    transfers_full = {}
-    for player in sorted_current:
+    max_players = max(0, min(int(num_replacements), len(sorted_current)))
+    selected_players = sorted_current[:max_players]
+    transfers_full = {
+        "bank": bank,
+        "transfer_pool_size": max_players,
+        "options": {},
+    }
+
+    for player in selected_players:
         candidates = replacements.find_replacements(
             player, bank, sorted_players, sorted_current
         )
-        transfers_full[player.get("web_name", "")] = {
-            "current": player,
-            "candidates": candidates,
+        transfers_full["options"][player.get("web_name", "")] = {
+            "current": _compact_transfer_player(player),
+            "candidates": [
+                _compact_transfer_player(candidate) for candidate in candidates
+            ],
         }
+
     return json.dumps(transfers_full, ensure_ascii=False, indent=2)
 
 

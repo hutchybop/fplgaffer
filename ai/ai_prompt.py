@@ -12,11 +12,15 @@ def ai_transfer_prompt():
         Never include <think> or hidden reasoning steps.
         ONLY ever return the suggested transfer and the reason.
 
-        Each key in the JSON represents a player currently in the user's team
-        (a potential transfer OUT).
-        Each value contains:
-        - "current": the full player data for that team player.
-        - "candidates": a list of full player data dicts representing
+        The JSON contains:
+        - "bank": current money in bank (millions)
+        - "transfer_pool_size": number of players being assessed for replacement
+        - "options": object where each key is a player currently in the team
+          (a potential transfer OUT).
+
+        Each value inside "options" contains:
+        - "current": player data for that team player.
+        - "candidates": a list of player data dicts representing
           possible replacements.
 
         Your task:
