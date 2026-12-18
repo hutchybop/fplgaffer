@@ -62,6 +62,9 @@ pip install --upgrade pip setuptools wheel
 pip install -r requirements.txt
 ```
 
+For tests, install `requirements-test.txt` and run `python -m pytest tests/`.
+The tests use an in-memory MongoDB mock and do not need an Atlas connection.
+
 ### 4. Create a `.env` File
 
 To Create a `.env` copy the included `.env_example` file and fill in the required keys:
@@ -74,11 +77,6 @@ cp .env_example .env
 FPL_TEAM_ID=YOUR_FPL_TEAM_ID
 ZEN_API_KEY=YOUR_ZEN_API_KEY
 AI_MODEL=gpt-5.4
-WILDCARD_MIN_SPEND_GAP=2.0
-WILDCARD_POOL_GKP=10
-WILDCARD_POOL_DEF=30
-WILDCARD_POOL_MID=30
-WILDCARD_POOL_FWD=20
 ```
 
 `ZEN_API_KEY` is optional. If omitted, AI features are disabled and core analysis still works.
@@ -127,6 +125,7 @@ Set these in the operator's `.env`, then recreate the container to load them:
 ```dotenv
 FPL_OIDC_CLIENT_ID=bfcbaf69-aade-4c1b-8f00-c1cb8a193030
 FPL_OIDC_REDIRECT_URI=https://fantasy.premierleague.com/a/login
+MONGODB_URI=mongodb+srv://USER_NAME:PASSWORD@CLUSTER.mongodb.net/fplgaffer?retryWrites=true&w=majority&appName=DB_NAME"
 ```
 
 Set `SECRET_KEY` to a stable, private random value of at least 32 characters
@@ -136,28 +135,52 @@ is the redirect used in this repo's prototype. PL can change what its client
 permits. The app also accepts the `/en/a/login` landing address and exchanges the
 code using the original configured URI. Your own app hostname is not a PL callback.
 
-The Compose example keeps `account.sqlite3` on the private `fpl_account` volume
-at `/app/account-data`, separate from reports. Keep that volume across restarts
-and restrict Docker host and backup access. An existing bind mount used instead
-must be owned by the app process, with directory mode `0700`. Disconnect removes
-the saved connection locally. It does not sign you out of Premier League.
+Use your Atlas cluster with a **dedicated database and database user** for
+FPLGaffer. Give the user `readWrite` on `fplgaffer` only, and allow the Docker
+host's outbound IP (or private network path) in Atlas Network Access. Copy the
+Atlas Drivers URI, include the app database name before `?`, and keep the Atlas
+connection options. URL-encode special characters in the database password.
+Keep `MONGODB_URI` private in `.env`; the app requires TLS with certificate
+and hostname validation. Limit Atlas data and backup access to the operator,
+and keep database command logging and profiling off for this database.
+
+The app creates the `fpl_account` collection in the URI's database on first
+use of **Connect FPL Account**. A single document uses MongoDB's default `_id`
+index and keeps the pending sign-in and saved connection together for atomic
+updates. Expired sign-ins are rejected and cleared when the account card next
+loads. Disconnect deletes the document from Atlas without signing you out of
+Premier League; any existing Atlas backups follow your configured retention.
+Missing Atlas configuration disables account connection. An Atlas outage shows
+an account-store error while public analysis and history remain available.
+
+If upgrading from SQLite, disconnect on the old build first if it is still
+running. Remove the `fpl_account:/app/account-data` service mount and the
+top-level `fpl_account` volume declaration from your own Compose file. Keep
+the `./reports:/app/reports` mount. Saved sign-ins are not migrated: connect
+again after deploying. Once Atlas has passed the checks below, remove the
+old credential-only volume if it exists. Use `docker volume ls` and
+`docker volume inspect <old-volume>` to confirm the exact old Compose volume,
+then `docker volume rm <old-volume>`. If you used a bind mount instead, remove
+only the former account-data directory. Leave the report storage in place.
 
 To check the deployment:
 
-1. On the Docker host, build this checkout with `docker build -t fplgaffer:phase1 .`.
-   Set the Compose service's `image` to `fplgaffer:phase1`, keep the existing
-   reports mount, and add the `fpl_account` mount from the example. With the
-   private access policy and `.env` in place, run
+1. On the Docker host, build this checkout with `docker build -t fplgaffer:atlas .`.
+   Set the Compose service's `image` to `fplgaffer:atlas` and keep the existing
+   reports mount. With the private access policy and `.env` in place, run
    `docker compose up -d --force-recreate fplgaffer`.
 2. Open the private HTTPS app. Choose **Connect FPL Account**, then **Open PL
    sign-in in a new tab**. Sign in on the PL tab and copy the full resulting
    address into the FPLGaffer form within 10 minutes. Submit **Verify Connection**.
    Expect **Connected** and your verified entry ID after the live squad read.
-3. Restart the container (`docker compose restart fplgaffer`) and
-   reload the app. Expect the same **Connected** status and entry ID.
+3. Restart the container (`docker compose restart fplgaffer`) and reload the app.
+   Expect the same **Connected** status and entry ID. Optionally, check in Atlas
+   that `fplgaffer.fpl_account` contains one document by checking the collection
+   count, without opening or sharing its contents.
 4. Choose **Disconnect**. Expect the entry ID to disappear and **Connect FPL
-   Account** to return. Run a public analysis with the configured `FPL_TEAM_ID`
-   and open an existing report from history. Both should still work.
+   Account** to return (and the Atlas collection count to return to zero).
+   Run a public analysis with the configured `FPL_TEAM_ID` and open an existing
+   report from history. Both should still work.
 
 Analysis continues to use public picks. If the saved access token expires,
 select **Reconnect** to verify the live squad again.

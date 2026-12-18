@@ -2,7 +2,6 @@
 
 import os
 import secrets
-from pathlib import Path
 
 from flask import (
     Blueprint,
@@ -16,8 +15,15 @@ from flask import (
     session,
     url_for,
 )
+from pymongo import MongoClient, ReadPreference, WriteConcern
+from pymongo.errors import PyMongoError
 
-from config.fpl_account import AccountError, FPLAccount, valid_redirect_uri
+from config.fpl_account import (
+    ACCOUNT_COLLECTION,
+    AccountError,
+    FPLAccount,
+    valid_redirect_uri,
+)
 
 account_routes = Blueprint("fpl_account", __name__, url_prefix="/account")
 
@@ -26,18 +32,49 @@ def init_account(app: Flask, secret: str) -> None:
     """Enable the account card only with complete operator configuration."""
     client_id = os.getenv("FPL_OIDC_CLIENT_ID", "").strip()
     redirect_uri = os.getenv("FPL_OIDC_REDIRECT_URI", "").strip()
-    if client_id and valid_redirect_uri(redirect_uri) and len(secret) >= 32:
-        app.extensions["fpl_account"] = FPLAccount(
-            client_id, redirect_uri, Path(app.root_path) / "account-data"
-        )
-        app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE="Lax")
+    mongo_uri = os.getenv("MONGODB_URI", "").strip()
     app.register_blueprint(account_routes)
+    if not (mongo_uri and client_id and valid_redirect_uri(redirect_uri)):
+        return
+    if len(secret) < 32:
+        return
+
+    client = None
+    try:
+        client = MongoClient(
+            mongo_uri,
+            connect=False,
+            connectTimeoutMS=3000,
+            serverSelectionTimeoutMS=3000,
+            timeoutMS=3000,
+            tls=True,
+            tlsInsecure=False,
+        )
+        database = client.get_default_database(
+            read_preference=ReadPreference.PRIMARY,
+            write_concern=WriteConcern(w="majority"),
+        )
+    except (PyMongoError, ValueError):
+        if client is not None:
+            client.close()
+        app.extensions["fpl_account_config_error"] = (
+            "The account store configuration is invalid. Check MONGODB_URI."
+        )
+        return
+
+    app.extensions["fpl_account"] = FPLAccount(
+        client_id, redirect_uri, database[ACCOUNT_COLLECTION]
+    )
+    app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE="Lax")
 
 
 def account_card() -> dict:
     """Prepare safe UI fields and per-browser form protection."""
     account = current_app.extensions.get("fpl_account")
     if account is None:
+        error = current_app.extensions.get("fpl_account_config_error")
+        if error:
+            return {"enabled": True, "error": error}
         return {"enabled": False}
     if "fpl_browser" not in session:
         session["fpl_browser"] = secrets.token_urlsafe(32)

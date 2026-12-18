@@ -17,7 +17,6 @@ RUN useradd --create-home --shell /bin/bash appuser
 
 COPY --from=builder /root/.local /home/appuser/.local
 COPY --chown=appuser:appuser . .
-RUN install -d -m 0700 -o appuser -g appuser /app/account-data
 
 ENV PATH=/home/appuser/.local/bin:$PATH
 ENV PYTHONUNBUFFERED=1

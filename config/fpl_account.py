@@ -1,19 +1,18 @@
-"""Single-account, read-only FPL connection and its private local store."""
+"""Single-account, read-only FPL connection backed by MongoDB."""
 
 import base64
 import hashlib
-import os
 import re
 import secrets
-import sqlite3
-import stat
 import time
-from contextlib import closing, contextmanager
-from pathlib import Path
+from contextlib import contextmanager
 from typing import Any, Iterator, Tuple
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
 import requests
+from pymongo import ReturnDocument
+from pymongo.collection import Collection
+from pymongo.errors import PyMongoError
 
 PL_ORIGIN = "account.premierleague.com"
 FPL_ORIGIN = "fantasy.premierleague.com"
@@ -22,6 +21,9 @@ FPL_API = f"https://{FPL_ORIGIN}/api"
 CALLBACK_PATHS = ("/a/login", "/en/a/login")
 FLOW_TTL = 600
 INACTIVE_FLOW = "That sign-in attempt is missing, expired or already used. Start again."
+STORE_UNAVAILABLE = "The private account store is unavailable. Try again."
+ACCOUNT_COLLECTION = "fpl_account"
+ACCOUNT_ID = "single-account"
 
 
 class AccountError(Exception):
@@ -106,74 +108,59 @@ def _request_json(method: str, url: str, failure: str, **kwargs: Any) -> dict:
 class FPLAccount:
     """Manage a verified entry and at most one pending browser sign-in."""
 
-    def __init__(self, client_id: str, redirect_uri: str, directory: Path) -> None:
+    def __init__(
+        self, client_id: str, redirect_uri: str, collection: Collection
+    ) -> None:
         self.client_id = client_id
         self.redirect_uri = redirect_uri
-        self.directory = directory
+        self.collection = collection
 
     @contextmanager
-    def _store(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        """Open the owner-only store, serializing changes across Gunicorn workers."""
+    def _store(self) -> Iterator[Collection]:
+        """Translate MongoDB failures without exposing configuration or commands."""
         try:
-            self.directory.mkdir(mode=0o700, exist_ok=True)
-            directory = self.directory.lstat()
-            if (
-                not stat.S_ISDIR(directory.st_mode)
-                or directory.st_uid != os.getuid()
-                or directory.st_mode & 0o077
-            ):
-                raise PermissionError
-            path = self.directory / "account.sqlite3"
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            try:
-                file = os.fstat(fd)
-                if (
-                    not stat.S_ISREG(file.st_mode)
-                    or file.st_uid != os.getuid()
-                    or file.st_mode & 0o077
-                ):
-                    raise PermissionError
-            finally:
-                os.close(fd)
-
-            with closing(sqlite3.connect(path)) as db, db:
-                db.row_factory = sqlite3.Row
-                db.execute("PRAGMA secure_delete = ON")
-                db.execute("""CREATE TABLE IF NOT EXISTS connection (
-                        id INTEGER PRIMARY KEY CHECK (id = 1),
-                        entry_id INTEGER NOT NULL, access_token TEXT NOT NULL,
-                        refresh_token TEXT, expires_at INTEGER, client_id TEXT NOT NULL
-                    )""")
-                db.execute("""CREATE TABLE IF NOT EXISTS pending (
-                        id INTEGER PRIMARY KEY CHECK (id = 1),
-                        browser TEXT NOT NULL, state TEXT NOT NULL, verifier TEXT,
-                        authorize_url TEXT NOT NULL, token_endpoint TEXT NOT NULL,
-                        client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
-                        expires_at INTEGER NOT NULL
-                    )""")
-                if write:
-                    db.execute("BEGIN IMMEDIATE")
-                yield db
-        except (OSError, sqlite3.Error):
-            raise AccountError("The private account store is unavailable.") from None
+            yield self.collection
+        except PyMongoError:
+            raise AccountError(STORE_UNAVAILABLE) from None
 
     def status(self, browser: str) -> dict:
         """Return the account card fields without exposing stored credentials."""
-        with self._store() as db:
-            connection = db.execute(
-                "SELECT entry_id, expires_at FROM connection"
-            ).fetchone()
-            pending = db.execute(
-                """SELECT authorize_url FROM pending
-                   WHERE browser = ? AND client_id = ? AND redirect_uri = ?
-                     AND verifier IS NOT NULL AND expires_at > ?""",
-                (browser, self.client_id, self.redirect_uri, time.time()),
-            ).fetchone()
-        expires_at = connection["expires_at"] if connection else None
+        now = time.time()
+        with self._store() as collection:
+            document = (
+                collection.find_one(
+                    {"_id": ACCOUNT_ID},
+                    {
+                        "connection.entry_id": 1,
+                        "connection.expires_at": 1,
+                        "pending.browser": 1,
+                        "pending.client_id": 1,
+                        "pending.redirect_uri": 1,
+                        "pending.expires_at": 1,
+                        "pending.authorize_url": 1,
+                    },
+                )
+                or {}
+            )
+            pending = document.get("pending", {})
+            if pending and pending["expires_at"] <= now:
+                # TTL indexes delete entire documents, including saved connections.
+                collection.update_one(
+                    {"_id": ACCOUNT_ID, "pending.expires_at": {"$lte": now}},
+                    {"$unset": {"pending": ""}},
+                )
+                pending = {}
+        connection = document.get("connection", {})
+        expires_at = connection.get("expires_at")
+        same_attempt = (
+            pending.get("browser") == browser
+            and pending.get("client_id") == self.client_id
+            and pending.get("redirect_uri") == self.redirect_uri
+        )
         return {
-            "entry_id": connection["entry_id"] if connection else None,
-            "expired": expires_at is not None and expires_at <= time.time(),
-            "authorize_url": pending["authorize_url"] if pending else None,
+            "entry_id": connection.get("entry_id"),
+            "expired": expires_at is not None and expires_at <= now,
+            "authorize_url": pending.get("authorize_url") if same_attempt else None,
         }
 
     def start(self, browser: str) -> None:
@@ -213,37 +200,56 @@ class FPLAccount:
                 "code_challenge_method": "S256",
             }
         )
-        with self._store(write=True) as db:
-            db.execute(
-                "INSERT OR REPLACE INTO pending VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    browser,
-                    state,
-                    verifier,
-                    f"{authorize}?{params}",
-                    token_endpoint,
-                    self.client_id,
-                    self.redirect_uri,
-                    int(time.time()) + FLOW_TTL,
-                ),
+        pending = {
+            "browser": browser,
+            "state": state,
+            "verifier": verifier,
+            "authorize_url": f"{authorize}?{params}",
+            "token_endpoint": token_endpoint,
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "expires_at": int(time.time()) + FLOW_TTL,
+        }
+        with self._store() as collection:
+            collection.update_one(
+                {"_id": ACCOUNT_ID}, {"$set": {"pending": pending}}, upsert=True
             )
 
     def complete(self, browser: str, value: str) -> None:
         """Consume the transaction and replace the saved account after validation."""
         code, state = _callback(value)
-        with self._store(write=True) as db:
-            flow = db.execute(
-                """SELECT * FROM pending
-                   WHERE browser = ? AND client_id = ? AND redirect_uri = ?
-                     AND verifier IS NOT NULL AND expires_at > ?""",
-                (browser, self.client_id, self.redirect_uri, time.time()),
-            ).fetchone()
-            if flow is None:
+        attempt = {
+            "_id": ACCOUNT_ID,
+            "pending.browser": browser,
+            "pending.client_id": self.client_id,
+            "pending.redirect_uri": self.redirect_uri,
+            "pending.expires_at": {"$gt": time.time()},
+            "pending.verifier": {"$exists": True},
+        }
+        with self._store() as collection:
+            current = collection.find_one(attempt, {"pending.state": 1})
+            if current is None:
                 raise AccountError(INACTIVE_FLOW)
-            if not secrets.compare_digest(state, flow["state"].encode("ascii")):
+            saved_state = current["pending"]["state"]
+            if not secrets.compare_digest(state, saved_state.encode("ascii")):
                 raise AccountError("This address does not match your sign-in attempt.")
-            # Commit before making network calls so a retry cannot exchange again.
-            db.execute("UPDATE pending SET verifier = NULL WHERE id = 1")
+            # Claim and remove the verifier atomically before making PL requests.
+            attempt["pending.expires_at"] = {"$gt": time.time()}
+            claimed = collection.find_one_and_update(
+                {**attempt, "pending.state": saved_state},
+                {
+                    "$unset": {
+                        "pending.verifier": "",
+                        "pending.authorize_url": "",
+                        "pending.token_endpoint": "",
+                    }
+                },
+                projection={"pending": 1},
+                return_document=ReturnDocument.BEFORE,
+            )
+            if claimed is None:
+                raise AccountError(INACTIVE_FLOW)
+        flow = claimed["pending"]
 
         failure = "Could not complete Premier League sign-in. Start again."
         tokens = _request_json(
@@ -274,17 +280,26 @@ class FPLAccount:
         )
         entry_id = self._verify_entry(access)
 
-        with self._store(write=True) as db:
-            # Cancel, disconnect or a newer attempt may have superseded this read.
-            if not db.execute(
-                "DELETE FROM pending WHERE state = ? AND verifier IS NULL",
-                (flow["state"],),
-            ).rowcount:
-                raise AccountError(INACTIVE_FLOW)
-            db.execute(
-                "INSERT OR REPLACE INTO connection VALUES (1, ?, ?, ?, ?, ?)",
-                (entry_id, access, refresh, expires_at, flow["client_id"]),
+        connection = {
+            "entry_id": entry_id,
+            "access_token": access,
+            "refresh_token": refresh,
+            "expires_at": expires_at,
+            "client_id": flow["client_id"],
+        }
+        with self._store() as collection:
+            # A newer attempt, cancellation or disconnect supersedes this read.
+            result = collection.update_one(
+                {
+                    "_id": ACCOUNT_ID,
+                    "pending.state": saved_state,
+                    "pending.verifier": {"$exists": False},
+                    "pending.expires_at": {"$gt": time.time()},
+                },
+                {"$set": {"connection": connection}, "$unset": {"pending": ""}},
             )
+            if not result.matched_count:
+                raise AccountError(INACTIVE_FLOW)
 
     def _verify_entry(self, access: str) -> int:
         """Verify account ownership and a usable live squad using read-only calls."""
@@ -314,11 +329,13 @@ class FPLAccount:
 
     def cancel(self, browser: str) -> None:
         """Discard the browser's pending connection without changing the account."""
-        with self._store(write=True) as db:
-            db.execute("DELETE FROM pending WHERE browser = ?", (browser,))
+        with self._store() as collection:
+            collection.update_one(
+                {"_id": ACCOUNT_ID, "pending.browser": browser},
+                {"$unset": {"pending": ""}},
+            )
 
     def disconnect(self) -> None:
-        """Remove the local connection and invalidate pending work."""
-        with self._store(write=True) as db:
-            db.execute("DELETE FROM pending")
-            db.execute("DELETE FROM connection")
+        """Remove the saved connection and pending sign-in in one operation."""
+        with self._store() as collection:
+            collection.delete_one({"_id": ACCOUNT_ID})

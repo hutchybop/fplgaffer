@@ -1,21 +1,23 @@
 import base64
 import hashlib
 import re
-import sqlite3
-import stat
 from html import unescape
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import mongomock
 import pytest
 import requests
 from flask import Flask
 from flask.testing import FlaskClient
+from pymongo import MongoClient
+from pymongo.collection import Collection
+from pymongo.errors import AutoReconnect
 
 import web
-from config import fpl_account
+from config import account_views, fpl_account
 from config.account_views import init_account
 
 CLIENT_ID = "test-web-client"
@@ -30,6 +32,7 @@ ACCESS = "synthetic-access-token"
 REFRESH = "synthetic-refresh-token"
 PROFILE = "synthetic-profile@example.test"
 ID_TOKEN = "synthetic-id-token"
+MONGO_URI = "mongodb://mongo.example.test/fplgaffer_test"
 ME = {"player": {"entry": ENTRY, "email": PROFILE}}
 PICKS = [{"element": element} for element in range(1, 16)]
 PUBLIC_PICKS = {"entry_history": {"bank": 15}, "picks": PICKS}
@@ -92,9 +95,19 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> tuple:
 
 
 @pytest.fixture
-def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: tuple) -> Flask:
+def mongo(monkeypatch: pytest.MonkeyPatch) -> Collection:
+    client = mongomock.MongoClient(MONGO_URI)
+    monkeypatch.setattr(account_views, "MongoClient", Mock(return_value=client))
+    return client.fplgaffer_test[fpl_account.ACCOUNT_COLLECTION]
+
+
+@pytest.fixture
+def app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: tuple, mongo: Collection
+) -> Flask:
     monkeypatch.setenv("FPL_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("FPL_OIDC_REDIRECT_URI", REDIRECT_URI)
+    monkeypatch.setenv("MONGODB_URI", MONGO_URI)
     secret = "test-only-flask-signing-key-with-32-characters"
     configured = Flask("test-account-config", root_path=str(tmp_path))
     init_account(configured, secret)
@@ -102,6 +115,7 @@ def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: tuple) -> Fla
         web.app.extensions, "fpl_account", configured.extensions["fpl_account"]
     )
     monkeypatch.setitem(web.app.config, "SECRET_KEY", secret)
+    monkeypatch.setitem(web.app.config, "SESSION_COOKIE_SECURE", True)
     monkeypatch.setitem(web.app.config, "TESTING", True)
     monkeypatch.setattr(web, "_nav_deadline_cache", {"timestamp": 0, "data": {}})
     monkeypatch.setattr(web.constants, "TEAM_ID", str(PUBLIC_ENTRY))
@@ -146,7 +160,7 @@ def _callback(state: str, origin: str = REDIRECT_URI) -> str:
 
 @pytest.mark.parametrize("path", ["/a/login", "/en/a/login"])
 def test_connect_and_persist(
-    app: Flask, upstream: tuple, tmp_path: Path, path: str
+    app: Flask, upstream: tuple, mongo: Collection, path: str
 ) -> None:
     client = app.test_client()
     csrf, params = _start(client)
@@ -186,21 +200,32 @@ def test_connect_and_persist(
         assert secret not in html
         assert secret not in str(cookie)
 
-    directory = tmp_path / "account-data"
-    db_file = directory / "account.sqlite3"
-    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
-    assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
-    assert PROFILE.encode() not in db_file.read_bytes()
-    assert ID_TOKEN.encode() not in db_file.read_bytes()
-    restarted = fpl_account.FPLAccount(CLIENT_ID, REDIRECT_URI, directory)
+    document = mongo.find_one({"_id": fpl_account.ACCOUNT_ID})
+    assert set(document) == {"_id", "connection"}
+    connection = document["connection"]
+    assert set(connection) == {
+        "entry_id",
+        "client_id",
+        "access_token",
+        "refresh_token",
+        "expires_at",
+    }
+    assert connection["access_token"] == ACCESS
+    assert connection["refresh_token"] == REFRESH
+    assert all(
+        secret not in str(document) for secret in (PROFILE, ID_TOKEN, CODE, verifier)
+    )
+
+    restarted_app = Flask("restarted-app")
+    init_account(restarted_app, app.secret_key)
+    restarted = restarted_app.extensions["fpl_account"]
     assert restarted.status("fresh-browser")["entry_id"] == ENTRY
 
     html = _post(client, "disconnect", csrf)
     assert "Connect FPL Account" in html
     assert f"Entry ID {ENTRY}" not in html
     assert restarted.status("fresh-browser")["entry_id"] is None
-    assert ACCESS.encode() not in db_file.read_bytes()
-    assert REFRESH.encode() not in db_file.read_bytes()
+    assert mongo.count_documents({}) == 0
 
 
 @pytest.mark.parametrize(
@@ -272,14 +297,21 @@ def test_state_browser_cancel_and_replay(app: Flask, upstream: tuple) -> None:
     )
 
 
-def test_expired_flow_can_restart(app: Flask, tmp_path: Path, upstream: tuple) -> None:
+def test_expired_flow_can_restart(
+    app: Flask, mongo: Collection, upstream: tuple
+) -> None:
     client = app.test_client()
     csrf, params = _start(client)
-    with sqlite3.connect(tmp_path / "account-data" / "account.sqlite3") as db:
-        db.execute("UPDATE pending SET expires_at = 0")
-    assert "Connect FPL Account" in _home(client)
+    _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
+    csrf, params = _start(client)
+    mongo.update_one(
+        {"_id": fpl_account.ACCOUNT_ID}, {"$set": {"pending.expires_at": 0}}
+    )
+    upstream[1].reset_mock()
     html = _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
     assert "missing, expired or already used" in html
+    assert f"Entry ID {ENTRY}" in html
+    assert "pending" not in mongo.find_one({"_id": fpl_account.ACCOUNT_ID})
     assert not any(call.args[0] == "POST" for call in upstream[1].call_args_list)
     _, replacement = _start(client)
     assert params["state"] != replacement["state"]
@@ -301,6 +333,29 @@ def test_disconnect_during_verification_does_not_restore_account(
     html = _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
     assert "missing, expired or already used" in html
     assert f"Entry ID {ENTRY}" not in html
+
+
+def test_callback_cannot_be_replayed_during_exchange(
+    app: Flask, mongo: Collection, upstream: tuple
+) -> None:
+    client = app.test_client()
+    csrf, params = _start(client)
+    with client.session_transaction(base_url=BASE_URL) as cookie:
+        browser = cookie["fpl_browser"]
+    pasted = _callback(params["state"][0])
+    responses, mocked = upstream
+
+    def replay_during_exchange() -> dict:
+        pending = mongo.find_one({"_id": fpl_account.ACCOUNT_ID})["pending"]
+        assert "verifier" not in pending
+        assert "authorize_url" not in pending
+        with pytest.raises(fpl_account.AccountError, match="already used"):
+            app.extensions["fpl_account"].complete(browser, pasted)
+        return MOCKED_RESPONSES[("POST", TOKEN_URL)]
+
+    responses[("POST", TOKEN_URL)].json.side_effect = replay_during_exchange
+    assert "Live squad verified" in _post(client, "callback", csrf, callback_url=pasted)
+    assert sum(call.args == ("POST", TOKEN_URL) for call in mocked.call_args_list) == 1
 
 
 @pytest.mark.parametrize(
@@ -371,12 +426,13 @@ def test_account_actions_require_post_and_csrf(app: Flask, action: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "client_id,redirect_uri,secret",
+    "client_id,redirect_uri,secret,mongo_uri",
     [
-        ("", REDIRECT_URI, "x" * 32),
-        (CLIENT_ID, "", "x" * 32),
-        (CLIENT_ID, "https://gaffer.test/a/login", "x" * 32),
-        (CLIENT_ID, REDIRECT_URI, "fpl-gaffer-secret-key"),
+        ("", REDIRECT_URI, "x" * 32, MONGO_URI),
+        (CLIENT_ID, "", "x" * 32, MONGO_URI),
+        (CLIENT_ID, "https://gaffer.test/a/login", "x" * 32, MONGO_URI),
+        (CLIENT_ID, REDIRECT_URI, "fpl-gaffer-secret-key", MONGO_URI),
+        (CLIENT_ID, REDIRECT_URI, "x" * 32, ""),
     ],
 )
 def test_disabled_config_keeps_public_ui(
@@ -385,11 +441,15 @@ def test_disabled_config_keeps_public_ui(
     client_id: str,
     redirect_uri: str,
     secret: str,
+    mongo_uri: str,
 ) -> None:
     monkeypatch.setenv("FPL_OIDC_CLIENT_ID", client_id)
     monkeypatch.setenv("FPL_OIDC_REDIRECT_URI", redirect_uri)
+    monkeypatch.setenv("MONGODB_URI", mongo_uri)
+    account_views.MongoClient.reset_mock()
     disabled = Flask("test-disabled-config")
     init_account(disabled, secret)
+    account_views.MongoClient.assert_not_called()
     assert "fpl_account" not in disabled.extensions
     monkeypatch.delitem(app.extensions, "fpl_account")
     client = app.test_client()
@@ -398,6 +458,64 @@ def test_disabled_config_keeps_public_ui(
     assert "Run Analysis" in html
     assert "Report History" in html
     assert client.post("/account/start", base_url=BASE_URL).status_code == 404
+
+
+def test_atlas_uri_selects_the_named_database_without_connecting(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(
+        "MONGODB_URI",
+        "mongodb+srv://mongo.example.test/fplgaffer_test?authSource=admin",
+    )
+    monkeypatch.setattr(account_views, "MongoClient", MongoClient)
+    configured = Flask("atlas-config")
+    init_account(configured, app.secret_key)
+    collection = configured.extensions["fpl_account"].collection
+    try:
+        assert collection.full_name == "fplgaffer_test.fpl_account"
+        assert collection.write_concern.document == {"w": "majority"}
+        assert configured.config["SESSION_COOKIE_SECURE"]
+    finally:
+        collection.database.client.close()
+
+
+def test_uri_requires_a_database_without_echoing_credentials(
+    app: Flask, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    uri = "mongodb://operator:synthetic-db-password@mongo.example.test/"
+    monkeypatch.setenv("MONGODB_URI", uri)
+    monkeypatch.setattr(account_views, "MongoClient", MongoClient)
+    bad_config = Flask("missing-mongo-database")
+    init_account(bad_config, app.secret_key)
+    assert "fpl_account" not in bad_config.extensions
+    monkeypatch.delitem(app.extensions, "fpl_account")
+    monkeypatch.setitem(
+        app.extensions,
+        "fpl_account_config_error",
+        bad_config.extensions["fpl_account_config_error"],
+    )
+    html = _home(app.test_client())
+    assert "Check MONGODB_URI" in html
+    assert "Public analysis is available" in html
+    assert "synthetic-db-password" not in html + caplog.text
+
+
+def test_mongo_write_failure_during_disconnect_does_not_claim_success(
+    app: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = app.test_client()
+    csrf, params = _start(client)
+    _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
+    collection = app.extensions["fpl_account"].collection
+    unavailable = AutoReconnect(f"synthetic error containing {ACCESS}")
+    monkeypatch.setattr(collection, "delete_one", Mock(side_effect=unavailable))
+    html = _post(client, "disconnect", csrf)
+    assert fpl_account.STORE_UNAVAILABLE in html
+    assert f"Entry ID {ENTRY}" in html
+    assert "FPL account disconnected" not in html
+    assert ACCESS not in html + caplog.text
 
 
 def test_public_analysis_and_history_with_connection(
@@ -414,7 +532,18 @@ def test_public_analysis_and_history_with_connection(
     _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
     _, mocked = upstream
     mocked.reset_mock()
-    for _ in range(2):
+    collection = app.extensions["fpl_account"].collection
+    for mode in ("connected", "disconnected", "unavailable"):
+        if mode == "disconnected":
+            _post(client, "disconnect", csrf)
+        elif mode == "unavailable":
+            monkeypatch.setattr(
+                collection, "find_one", Mock(side_effect=AutoReconnect(ACCESS))
+            )
+            home = _home(client)
+            assert fpl_account.STORE_UNAVAILABLE in home
+            assert ACCESS not in home
+            assert "Run Analysis" in home
         response = client.post(
             "/analyze",
             data={"mode": "transfer", "num_replacements": 0},
@@ -434,7 +563,6 @@ def test_public_analysis_and_history_with_connection(
             secret in ai.call_args.args[0]
             for secret in (ACCESS, REFRESH, PROFILE, CODE, str(ENTRY))
         )
-        _post(client, "disconnect", csrf)
     assert "Synthetic historical report" in client.get(
         "/report/GW_8_report.txt", base_url=BASE_URL
     ).get_data(as_text=True)

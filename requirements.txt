@@ -18,3 +18,4 @@ scikit-learn
 flask
 gunicorn
 pulp
+pymongo>=4.20,<5
