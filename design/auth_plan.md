@@ -70,22 +70,33 @@ file if GitHub is unavailable). Read git status and inspect the relevant entry p
 and completed dependencies before editing. Treat the issue's acceptance criteria as
 the scope; leave subsequent phases for their own windows.
 
-FPLGaffer is a private Flask/Docker recommendation app. Keep public mode and existing
+FPLGaffer is a Flask app intended for a private Docker deployment. During
+implementation, I run it locally with `python3 web.py`. Keep public mode and existing
 report history usable. FPL connections are read-only. Keep logic outside Flask routes
 where practical and keep all auth secrets and personal account data out of output,
 AI requests, source control and fixtures. Do not read the prototype's auth cache files.
 For weekly free and paid transfers, outgoing IDs must come only from the recommended
 baseline XI for the target gameweek. Follow the selected issue's public-mode behavior.
 
-Implement through the app's normal entry points. Add focused tests in tests/ with
-sanitized FPL fixtures; mock upstream FPL and AI calls. Run those tests, the full
-available test suite (python -m pytest tests/ using the repo environment), and the
-repo lint/format checks on touched Python files without reformatting unrelated code.
-Perform the issue's browser checks with mocked data where possible. If a live check
-requires my PL sign-in or deployment, give exact steps and expected results without
-asking me to paste secrets or private responses into chat.
+Implement through the app's normal entry points and keep the result compatible with
+the intended Docker deployment, but do not build or run Docker, use Docker Compose,
+deploy to the server, or ask me to validate Docker during these phases. Those checks
+will happen once all phases are implemented and tested locally. Treat any issue's
+deployment smoke test, live Atlas connection, and real PL sign-in as deferred final
+deployment checks, not blockers for phase completion. Do not require Atlas or real
+PL credentials for local tests.
 
-Finish with what changed, verification results, what I still need to validate,
-and any interface decisions or unresolved assumptions the next phase needs.
+Add focused tests in tests/ with sanitized FPL fixtures; mock upstream FPL and AI
+calls. Run those tests, the full available test suite (`python -m pytest tests/`
+using the repo environment), and the repo lint/format checks on touched Python files
+without reformatting unrelated code. Perform the issue's browser checks locally with
+mocked data where possible; keep the app runnable via `python3 web.py`. If a check
+cannot be performed locally because it requires deployment, Atlas, or my PL sign-in,
+record it as deferred and give exact steps and expected results for the eventual
+deployment, without asking me to paste secrets or private responses into chat.
+
+Finish with what changed, local verification results, deployment checks deferred
+until all phases are complete, and any interface decisions or unresolved assumptions
+the next phase needs.
 Do not implement the next issue or publish changes unless asked.
 ```
