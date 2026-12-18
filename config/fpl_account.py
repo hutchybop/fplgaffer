@@ -451,7 +451,9 @@ class FPLAccount:
         try:
             return SquadSnapshot.from_fpl(team, "live", entry, time.time())
         except InvalidSquad:
-            raise AccountError(failure) from None
+            raise AccountError(
+                f"{failure} Lineup unavailable: FPL returned invalid picks."
+            ) from None
 
     def _read_connection(self) -> Optional[dict]:
         """Read the current connection from the primary."""

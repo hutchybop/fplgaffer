@@ -34,11 +34,17 @@
         </h4>
     </div>
     <div class="card-body">
-        
+        {% for note in section.notes %}
+        <p>{{ note }}</p>
+        {% endfor %}
+
         {% if section.tables %}
             {% for table in section.tables %}
             <div class="table-responsive mb-3">
-                <table class="table table-bordered table-striped table-sm">
+                <table class="table table-bordered table-striped table-sm{% if table.caption %} caption-top{% endif %}">
+                    {% if table.caption %}
+                    <caption>{{ table.caption }}</caption>
+                    {% endif %}
                     <thead class="table-dark">
                         <tr>
                             {% for header in table.headers %}

@@ -24,9 +24,9 @@ from ai import ai_advisor, ai_prompt, wildcard_validator
 from config import constants, settings
 from config.account_views import account_card, init_account, private_account_response
 from config.fpl_account import AccountAccessError, AccountError
-from models import ratings, replacements, sort, wildcard_optimizer
+from models import lineup, ratings, replacements, sort, wildcard_optimizer
 from models.squad_snapshot import SquadSnapshot, format_sync_time
-from utils import file_handlers, format_date, print_output
+from utils import file_handlers, format_date, lineup_report, print_output
 
 app = Flask(__name__)
 configured_secret = os.getenv("SECRET_KEY", "").strip()
@@ -115,12 +115,28 @@ def run_analysis(
         _write_snapshot_details(snapshot, output)
     write()
 
-    players = settings.format_all_players(bootstrap_data)
-    players = ratings.compute_ml_ratings(players, weights, mode)
+    fixtures = settings.fetch_fixture_data()
+    players = settings.format_all_players(bootstrap_data, fixtures)
+    if players:
+        players = ratings.compute_ml_ratings(players, weights, mode)
     sorted_players = sort.sort_players(players)
+    checks = []
 
     if snapshot is not None:
         sorted_current = sort.sort_current_team(sorted_players, snapshot.player_ids)
+        baseline = None
+        unavailable_reason = ""
+        try:
+            baseline = lineup.recommend_lineup(
+                snapshot.player_ids,
+                bootstrap_data["elements"],
+                next_event if next_event in bootstrap_data["events"] else {},
+                fixtures,
+            )
+        except lineup.LineupUnavailable as error:
+            unavailable_reason = str(error)
+        lineup_report.write_lineup(output, baseline, unavailable_reason)
+
         write(f"\n{'=' * 60}")
         write(f"TRANSFER MODE ({format_date.format_date_with_ordinal()})")
         write(f"{'=' * 60}")
@@ -130,12 +146,14 @@ def run_analysis(
         write("Players sorted by performance score (lowest to highest)")
         print_output.print_players(sorted_current, file=output)
 
+        starter_ids = set(baseline.starter_ids) if baseline else set()
+        starters_by_rating = [p for p in sorted_current if p["id"] in starter_ids]
         checks = _replacement_checks(
-            snapshot, sorted_players, sorted_current[:num_replacements]
+            snapshot, sorted_players, starters_by_rating[:num_replacements]
         )
-        if num_replacements > 0:
+        if checks:
             write(f"\n{'=' * 60}")
-            write(f"REPLACEMENT SUGGESTIONS FOR {num_replacements} PLAYERS")
+            write(f"REPLACEMENT SUGGESTIONS FOR {len(checks)} STARTERS")
             write(f"{'=' * 60}")
             for player, candidates, note in checks:
                 player_name = player.get("web_name", "")
@@ -190,20 +208,25 @@ def run_analysis(
     ai_response = ""
     ai_model_label = "not used"
     use_live_account = snapshot is not None and snapshot.source == "live"
+    # Keep the existing public AI summary when zero replacements were requested.
+    explain_transfers = bool(checks) or num_replacements == 0
 
     try:
-        if not use_live_account:
+        if not use_live_account and (mode != "transfer" or explain_transfers):
             api_available, client = settings.ai_client()
             ai_model_label = get_ai_model_label(api_available)
         if use_live_account:
             ai_response = "Live squad data stays local. AI was not used for this run."
         elif mode == "transfer":
-            ai_response = ai_advisor.ai_fpl_helper(
-                process_transfers(checks),
-                ai_prompt.ai_transfer_prompt(),
-                client,
-                api_available,
-            )
+            if explain_transfers:
+                ai_response = ai_advisor.ai_fpl_helper(
+                    process_transfers(checks),
+                    ai_prompt.ai_transfer_prompt(),
+                    client,
+                    api_available,
+                )
+            else:
+                ai_response = "No baseline XI replacement options to explain."
         else:
             optimization = wildcard_optimizer.optimize_wildcard_squad(
                 wildcard_trimmed,
@@ -712,7 +735,10 @@ def view_report(filename: str) -> Response:
     if content.startswith("Report details:\n"):
         header, _, content = content.partition("\n\n")
         details = header.splitlines()[1:]
+    lineup_section, content = lineup_report.extract_lineup(content)
     sections = parse_report_content(content)
+    if lineup_section:
+        sections.insert(0, lineup_section)
     display_name = format_report_name(filename)
     return private_account_response(
         app.make_response(

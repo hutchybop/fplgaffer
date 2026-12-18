@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -30,7 +31,9 @@ BOOTSTRAP = {
         {
             "id": player,
             "web_name": f"Fixture P{player:02}",
-            "element_type": (player - 1) % 4 + 1,
+            "element_type": {1: 2, 5: 3, 16: 2, 17: 2, 21: 2}.get(
+                player, (player - 1) % 4 + 1
+            ),
             "team": (player - 1) // 4 + 1,
             "now_cost": {17: 53, 21: 52}.get(player, 50 if player <= 16 else 65),
             "minutes": player * 30,
@@ -159,6 +162,7 @@ def test_live_uses_verified_entry_and_sale_price(
     assert "Snapshot gameweek: Unknown" in live
     assert "Target gameweek: GW 9" in live
     assert "Fixture P16" in live
+    assert "Lineup recommendation" in live and "<caption>Starting XI</caption>" in live
     assert "Fixture P01" not in live
     assert "Fixture P21" in live  # Costs 52, exactly bank (7) plus sale price (45).
     assert "Fixture P17" not in live  # Costs 53, below bank plus market price (57).
@@ -198,14 +202,19 @@ def test_explicit_and_configured_public_entries_are_request_local(
     assert "market-price estimates" in configured
     assert "Snapshot gameweek: GW 8" in configured
     assert "Target gameweek: GW 9" in configured
+    assert "<caption>Bench</caption>" in configured
     assert [
         call.args[1]
         for call in upstream.call_args_list
         if call.args[1] not in {web.constants.BOOTSTRAP_URL, web.constants.FIXTURE_URL}
     ] == [public_url(OTHER_ENTRY), public_url(PUBLIC_ENTRY)]
-    for call in ai.call_args_list:
+    assert ai.call_count == 2
+    for call, count in zip(ai.call_args_list, (0, 11)):
         payload = call.args[0]
-        assert "bank" not in json.loads(payload)
+        decoded = json.loads(payload)
+        assert "bank" not in decoded
+        assert decoded["transfer_pool_size"] == count
+        assert "Fixture P01" not in decoded["options"]  # An injured bench defender.
         assert all(
             str(entry) not in payload
             for entry in (LIVE_ENTRY, PUBLIC_ENTRY, OTHER_ENTRY)
@@ -330,3 +339,72 @@ def test_manual_wildcard_without_entry_or_account(
         web.constants.FIXTURE_URL,
     }
     assert client.get("/results").headers["Location"] == "/report/Wildcard_report.txt"
+
+
+def test_lineup_with_ai_disabled_and_history(
+    analysis: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client, _, ai, _ = analysis
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (False, None))
+    html = run_report(client, source="public")
+    for caption, count in (("Starting XI", 11), ("Bench", 4)):
+        table = html.split(f"<caption>{caption}</caption>", 1)[1].split("</table>")[0]
+        assert table.split("<tbody>")[1].count("<tr>") == count
+    assert "<td>Captain</td>" in html and "<td>Vice-captain</td>" in html
+    assert "Public Team ID (deadline picks)" in html and "GW 9 · XI projection" in html
+    assert "AI Model: disabled (no API key)" in html
+    file = tmp_path / "reports" / "GW_8_report.txt"
+    file.write_text(
+        "TRANSFER MODE\nFPL TEAM ASSESSMENT\n"
+        "| Name | Pos |\n| Old | DEF |\nAI Response\n"
+    )
+    history = client.get("/report/GW_8_report.txt").get_data(as_text=True)
+    assert "<td>Old</td>" in history and "Lineup recommendation" not in history
+    assert ai.call_args.args[2:] == (None, False)
+
+
+def test_only_displayed_starters_are_in_public_transfer_payload(
+    analysis: tuple,
+) -> None:
+    client, _, ai, _ = analysis
+    html = run_report(client, source="public", num_replacements=15)
+    starting_xi = html.split("<caption>Starting XI</caption>")[1].split("</table>")[0]
+    baseline_names = set(re.findall(r"Fixture P\d+", starting_xi))
+    payload = json.loads(ai.call_args.args[0])
+    assert len(baseline_names) == 11
+    assert set(payload["options"]) == baseline_names
+    assert all(
+        p["id"] not in range(1, 16)
+        for option in payload["options"].values()
+        for p in option["candidates"]
+    )
+
+
+def test_invalid_player_data_disables_lineup_and_replacements(analysis: tuple) -> None:
+    client, upstream, ai, _ = analysis
+    bootstrap = deepcopy(BOOTSTRAP)
+    bootstrap["elements"] = bootstrap["elements"][1:]
+    upstream.side_effect = lambda method, url, **kw: (
+        Mock(status_code=200, **{"json.return_value": bootstrap})
+        if url == web.constants.BOOTSTRAP_URL
+        else fake_upstream(method, url, **kw)
+    )
+    html = run_report(client, source="public", num_replacements=11)
+    assert "Lineup unavailable: The squad could not be matched" in html
+    assert "Starting XI" not in html and "Replace:" not in html
+    ai.assert_not_called()
+
+
+def test_incomplete_public_payload_explains_unavailable_lineup(analysis: tuple) -> None:
+    client, upstream, ai, _ = analysis
+    upstream.side_effect = lambda method, url, **kw: (
+        Mock(status_code=200, **{"json.return_value": {"picks": [{"element": 1}]}})
+        if url == public_url(PUBLIC_ENTRY)
+        else fake_upstream(method, url, **kw)
+    )
+    response = client.post("/analyze", data={"source": "public"}, follow_redirects=True)
+    assert response.request.path == "/"
+    assert "Lineup unavailable: FPL returned incomplete or invalid public picks." in (
+        response.get_data(as_text=True)
+    )
+    ai.assert_not_called()

@@ -21,8 +21,8 @@
                         </select>
                     </div>
                     <div class="mb-3" id="replacementsField">
-                        <label class="form-label" for="replacementCount">Number of players to show replacements for (0-15)</label>
-                        <input type="number" name="num_replacements" id="replacementCount" class="form-control" value="{{ num_replacements }}" min="0" max="15">
+                        <label class="form-label" for="replacementCount">Number of recommended starters to show replacements for (0–11)</label>
+                        <input type="number" name="num_replacements" id="replacementCount" class="form-control" value="{{ [num_replacements, 11]|min }}" min="0" max="11">
                     </div>
                     <div class="mb-3" id="teamCostField" hidden>
                         <label class="form-label" for="teamCost">Manual Wildcard budget (£m)</label>

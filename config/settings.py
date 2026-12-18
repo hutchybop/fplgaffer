@@ -1,6 +1,7 @@
 import statistics
 import sys
 import time
+from typing import Optional
 
 import requests
 from openai import OpenAI
@@ -127,15 +128,19 @@ def safe_chance(v):
         return 100.0  # fallback
 
 
-def format_all_players(bootstrap_data):
+def format_all_players(
+    bootstrap_data: dict, fixture_data: Optional[list] = None
+) -> list:
     """
     Format all player data with team statistics.
     Args:
         bootstrap_data: json of all the FPL bootstrap data (fetch_bootstrap_data)
+        fixture_data: already fetched public fixtures, if supplied
     Returns:
         player: List of player dict with team stats
     """
-    fixture_data = fetch_fixture_data()
+    if fixture_data is None:
+        fixture_data = fetch_fixture_data()
     team_data = team_stats(bootstrap_data, fixture_data)
     players = []
     for el in bootstrap_data["elements"]:
@@ -242,6 +247,10 @@ def fetch_public_snapshot(entry_id: int, gameweek: int) -> SquadSnapshot:
         if not isinstance(data, dict):
             raise InvalidSquad
         return SquadSnapshot.from_fpl(data, "public", entry_id, time.time(), gameweek)
+    except InvalidSquad:
+        raise PublicSquadError(
+            "Lineup unavailable: FPL returned incomplete or invalid public picks."
+        ) from None
     except (requests.RequestException, ValueError):
         raise PublicSquadError(
             "Could not read public deadline picks. Check the Team ID and "
