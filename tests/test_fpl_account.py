@@ -1,8 +1,11 @@
 import base64
 import hashlib
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from html import unescape
 from pathlib import Path
+from threading import Event
 from typing import Any
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -17,7 +20,7 @@ from pymongo.collection import Collection
 from pymongo.errors import AutoReconnect
 
 import web
-from config import account_views, fpl_account
+from config import account_views, fpl_account, renew_fpl
 from config.account_views import init_account
 
 CLIENT_ID = "test-web-client"
@@ -170,7 +173,7 @@ def test_connect_and_persist(
     pasted = _callback(params["state"][0], f"https://{fpl_account.FPL_ORIGIN}{path}")
     html = _post(client, "callback", csrf, callback_url=pasted)
     assert "Live squad verified" in html
-    assert f"Entry ID {ENTRY}" in html
+    assert "<strong>Connected</strong>" in html
     assert "Reconnect" in html
 
     _, mocked = upstream
@@ -196,7 +199,7 @@ def test_connect_and_persist(
         assert call.kwargs["headers"] == {"x-api-authorization": f"Bearer {ACCESS}"}
     with client.session_transaction(base_url=BASE_URL) as cookie:
         assert set(cookie) == {"fpl_browser", "fpl_csrf"}
-    for secret in (CODE, ACCESS, REFRESH, PROFILE, ID_TOKEN, verifier):
+    for secret in (CODE, ACCESS, REFRESH, PROFILE, ID_TOKEN, verifier, str(ENTRY)):
         assert secret not in html
         assert secret not in str(cookie)
 
@@ -210,6 +213,9 @@ def test_connect_and_persist(
         "refresh_token",
         "expires_at",
         "last_synced",
+        "generation",
+        "token_endpoint",
+        "redirect_uri",
     }
     assert connection["last_synced"] > 0
     assert connection["access_token"] == ACCESS
@@ -221,12 +227,12 @@ def test_connect_and_persist(
     restarted_app = Flask("restarted-app")
     init_account(restarted_app, app.secret_key)
     restarted = restarted_app.extensions["fpl_account"]
-    assert restarted.status("fresh-browser")["entry_id"] == ENTRY
+    assert restarted.status("fresh-browser")["state"] == "Connected"
 
     html = _post(client, "disconnect", csrf)
     assert "Connect FPL Account" in html
-    assert f"Entry ID {ENTRY}" not in html
-    assert restarted.status("fresh-browser")["entry_id"] is None
+    assert "<strong>Disconnected</strong>" in html
+    assert restarted.status("fresh-browser")["state"] == "Disconnected"
     assert mongo.count_documents({}) == 0
 
 
@@ -312,7 +318,7 @@ def test_expired_flow_can_restart(
     upstream[1].reset_mock()
     html = _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
     assert "missing, expired or already used" in html
-    assert f"Entry ID {ENTRY}" in html
+    assert "<strong>Connected</strong>" in html
     assert "pending" not in mongo.find_one({"_id": fpl_account.ACCOUNT_ID})
     assert not any(call.args[0] == "POST" for call in upstream[1].call_args_list)
     _, replacement = _start(client)
@@ -334,7 +340,7 @@ def test_disconnect_during_verification_does_not_restore_account(
     team_response.json.side_effect = disconnect_while_reading
     html = _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
     assert "missing, expired or already used" in html
-    assert f"Entry ID {ENTRY}" not in html
+    assert "<strong>Disconnected</strong>" in html
 
 
 def test_callback_cannot_be_replayed_during_exchange(
@@ -409,7 +415,7 @@ def test_failed_replacement_preserves_connection_and_hides_secrets(
     pasted = _callback(params["state"][0])
     html = _post(client, "callback", csrf, callback_url=pasted)
     assert message in html
-    assert f"Entry ID {ENTRY}" in html
+    assert "<strong>Connected</strong>" in html
     if phase != "team":
         assert not any("/my-team/" in call.args[1] for call in mocked.call_args_list)
     captured = capsys.readouterr()
@@ -476,6 +482,7 @@ def test_atlas_uri_selects_the_named_database_without_connecting(
     try:
         assert collection.full_name == "fplgaffer_test.fpl_account"
         assert collection.write_concern.document == {"w": "majority"}
+        assert collection.read_concern.level == "majority"
         assert configured.config["SESSION_COOKIE_SECURE"]
     finally:
         collection.database.client.close()
@@ -515,7 +522,7 @@ def test_mongo_write_failure_during_disconnect_does_not_claim_success(
     monkeypatch.setattr(collection, "delete_one", Mock(side_effect=unavailable))
     html = _post(client, "disconnect", csrf)
     assert fpl_account.STORE_UNAVAILABLE in html
-    assert f"Entry ID {ENTRY}" in html
+    assert "<strong>Connected</strong>" in html
     assert "FPL account disconnected" not in html
     assert ACCESS not in html + caplog.text
 
@@ -568,3 +575,363 @@ def test_public_analysis_and_history_with_connection(
     assert "Synthetic historical report" in client.get(
         "/report/GW_8_report.txt", base_url=BASE_URL
     ).get_data(as_text=True)
+
+
+ROTATED_ACCESS = "synthetic-rotated-access"
+ROTATED_REFRESH = "synthetic-rotated-refresh"
+ROTATED = {
+    "access_token": ROTATED_ACCESS,
+    "refresh_token": ROTATED_REFRESH,
+    "expires_in": 3600,
+    "id_token": ID_TOKEN,
+}
+LIVE_CALL = ("GET", f"{fpl_account.FPL_API}/my-team/{ENTRY}/")
+REFRESH_CALL = ("POST", TOKEN_URL)
+
+
+@pytest.fixture
+def signed_in(app: Flask, upstream: tuple) -> tuple:
+    client = app.test_client()
+    csrf, params = _start(client)
+    _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
+    responses, mocked = upstream
+    responses[REFRESH_CALL] = _reply(ROTATED)
+    mocked.reset_mock()
+    return client, app.extensions["fpl_account"], responses, mocked
+
+
+def _set_connection(mongo: Collection, **fields: Any) -> None:
+    mongo.update_one(
+        {"_id": fpl_account.ACCOUNT_ID},
+        {"$set": {f"connection.{field}": value for field, value in fields.items()}},
+    )
+
+
+def _connection(mongo: Collection) -> dict:
+    return mongo.find_one({"_id": fpl_account.ACCOUNT_ID})["connection"]
+
+
+@pytest.mark.parametrize("seconds_left", [-60, 60, 3600])
+def test_refresh_window_rotation_and_restart(
+    signed_in: tuple, mongo: Collection, seconds_left: int
+) -> None:
+    client, account, _, mocked = signed_in
+    _set_connection(mongo, expires_at=time.time() + seconds_left)
+    due = seconds_left <= fpl_account.REFRESH_AHEAD
+    assert ("<strong>Expiring soon</strong>" in _home(client)) is due
+    mocked.assert_not_called()
+    snapshot = account.live_snapshot()
+    if due:
+        renewal, live = mocked.call_args_list
+        assert renewal.args == REFRESH_CALL
+        assert renewal.kwargs["allow_redirects"] is False
+        assert renewal.kwargs["data"] == {
+            "grant_type": "refresh_token",
+            "client_id": CLIENT_ID,
+            "refresh_token": REFRESH,
+        }
+        assert live.kwargs["headers"]["x-api-authorization"] == (
+            f"Bearer {ROTATED_ACCESS}"
+        )
+    else:
+        assert [call.args for call in mocked.call_args_list] == [LIVE_CALL]
+    saved = _connection(mongo)
+    assert "renewal" not in saved and "id_token" not in saved
+    assert saved["last_synced"] == snapshot.fetched_at
+    assert saved["refresh_token"] == (ROTATED_REFRESH if due else REFRESH)
+    restarted = fpl_account.FPLAccount(CLIENT_ID, REDIRECT_URI, mongo)
+    mocked.reset_mock()
+    restarted.live_snapshot()
+    assert [call.args for call in mocked.call_args_list] == [LIVE_CALL]
+    assert "<strong>Connected</strong>" in _home(client)
+
+
+def test_legacy_connection_uses_discovery_and_preserves_omitted_refresh_token(
+    signed_in: tuple, mongo: Collection
+) -> None:
+    _, account, responses, mocked = signed_in
+    mongo.update_one(
+        {"_id": fpl_account.ACCOUNT_ID},
+        {
+            "$unset": {
+                "connection.token_endpoint": "",
+                "connection.generation": "",
+                "connection.redirect_uri": "",
+            },
+            "$set": {"connection.expires_at": 1},
+        },
+    )
+    responses[REFRESH_CALL] = _reply({"access_token": ROTATED_ACCESS})
+    account.live_snapshot()
+    assert [call.args for call in mocked.call_args_list] == [
+        ("GET", fpl_account.DISCOVERY_URL),
+        REFRESH_CALL,
+        LIVE_CALL,
+    ]
+    assert _connection(mongo)["refresh_token"] == REFRESH
+    assert _connection(mongo)["expires_at"] is None
+
+
+@pytest.mark.parametrize(
+    "denial_status,retry_status", [(401, 200), (401, 401), (403, 200)]
+)
+def test_rejected_bearer_refreshes_and_retries_once(
+    signed_in: tuple, mongo: Collection, denial_status: int, retry_status: int
+) -> None:
+    client, account, responses, mocked = signed_in
+    _set_connection(mongo, expires_at=None)
+    previous_sync = _connection(mongo)["last_synced"]
+    original_response = responses[LIVE_CALL]
+
+    def reject_then_read(method: str, url: str, **kwargs: Any) -> Mock:
+        if (method, url) == LIVE_CALL:
+            if kwargs["headers"]["x-api-authorization"] == f"Bearer {ACCESS}":
+                denied = _reply(status=denial_status)
+                denied.headers = {
+                    "WWW-Authenticate": 'Bearer realm="FPL", error="invalid_token"'
+                }
+                return denied
+            assert _connection(mongo)["access_token"] == ROTATED_ACCESS
+            if retry_status == 200:
+                return original_response
+            return _reply(status=retry_status)
+        return responses[method, url]
+
+    mocked.side_effect = reject_then_read
+    if retry_status == 200:
+        assert account.live_snapshot().fetched_at > previous_sync
+    else:
+        with pytest.raises(fpl_account.AccountAccessError, match="Reconnect"):
+            account.live_snapshot()
+        assert _connection(mongo)["last_synced"] == previous_sync
+        assert "<strong>Reconnect needed</strong>" in _home(client)
+    assert [call.args for call in mocked.call_args_list] == [
+        LIVE_CALL,
+        REFRESH_CALL,
+        LIVE_CALL,
+    ]
+
+
+def test_generic_forbidden_response_does_not_refresh(signed_in: tuple) -> None:
+    client, account, responses, mocked = signed_in
+    forbidden = _reply(status=403)
+    forbidden.headers = {}
+    responses[LIVE_CALL] = forbidden
+    with pytest.raises(fpl_account.AccountError, match="Could not read the live"):
+        account.live_snapshot()
+    assert [call.args for call in mocked.call_args_list] == [LIVE_CALL]
+    assert "<strong>Connected</strong>" in _home(client)
+
+
+def test_sign_in_without_refresh_token_works_until_access_expires(
+    app: Flask, mongo: Collection, upstream: tuple
+) -> None:
+    client = app.test_client()
+    csrf, params = _start(client)
+    responses, mocked = upstream
+    responses[REFRESH_CALL] = _reply({"access_token": ACCESS, "expires_in": 60})
+    html = _post(client, "callback", csrf, callback_url=_callback(params["state"][0]))
+    assert "<strong>Expiring soon</strong>" in html
+    assert "PL did not provide a refresh token" in html
+    account = app.extensions["fpl_account"]
+    mocked.reset_mock()
+    account.live_snapshot()
+    assert [call.args for call in mocked.call_args_list] == [LIVE_CALL]
+    _set_connection(mongo, expires_at=1)
+    mocked.reset_mock()
+    assert "<strong>Reconnect needed</strong>" in _home(client)
+    with pytest.raises(
+        fpl_account.AccountAccessError, match="Saved FPL access expired"
+    ):
+        account.live_snapshot()
+    mocked.assert_not_called()
+
+
+def test_renewal_timeout_is_retryable(signed_in: tuple, mongo: Collection) -> None:
+    _, account, responses, mocked = signed_in
+    _set_connection(mongo, expires_at=1)
+    original = mocked.side_effect
+    mocked.side_effect = requests.Timeout(REFRESH)
+    with pytest.raises(fpl_account.AccountError, match="Could not renew FPL access"):
+        account.live_snapshot()
+    assert "renewal" not in _connection(mongo)
+    mocked.side_effect = original
+    responses[REFRESH_CALL] = _reply(ROTATED)
+    assert account.live_snapshot().entry_id == ENTRY
+
+
+@pytest.mark.parametrize(
+    "status,error",
+    [(400, "invalid_grant"), (400, "unsupported_grant_type"), (503, "unavailable")],
+)
+def test_renewal_failure_preserves_sync_and_public_mode(
+    signed_in: tuple,
+    mongo: Collection,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    error: str,
+) -> None:
+    client, _, responses, mocked = signed_in
+    ai = Mock(return_value="Synthetic AI recommendation")
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (True, object()))
+    monkeypatch.setattr(web.ai_advisor, "ai_fpl_helper", ai)
+    _set_connection(mongo, expires_at=1)
+    saved = _connection(mongo)
+    responses[REFRESH_CALL] = _reply(
+        {"error": error, "error_description": f"{REFRESH} {PROFILE}"}, status
+    )
+    response = client.post(
+        "/analyze", data={"source": "live", "num_replacements": 0}, base_url=BASE_URL
+    )
+    html = response.get_data(as_text=True)
+    assert response.status_code == 200
+    assert "Run with public snapshot" in html and 'value="public" selected' in html
+    assert not any(private in html for private in (REFRESH, ACCESS, PROFILE))
+    assert [call.args for call in mocked.call_args_list].count(REFRESH_CALL) == 1
+    assert LIVE_CALL not in [call.args for call in mocked.call_args_list]
+    assert _connection(mongo)["last_synced"] == saved["last_synced"]
+    assert "renewal" not in _connection(mongo)
+    ai.assert_not_called()
+    public = client.post(
+        "/analyze",
+        data={"source": "public", "num_replacements": 0},
+        base_url=BASE_URL,
+        follow_redirects=True,
+    )
+    assert "Public Team ID (deadline picks)" in public.get_data(as_text=True)
+    if status == 400:
+        assert "<strong>Reconnect needed</strong>" in html
+        assert "refresh_token" not in _connection(mongo)
+        csrf, params = _start(client)
+        responses[REFRESH_CALL] = _reply(MOCKED_RESPONSES[REFRESH_CALL])
+        html = _post(
+            client, "callback", csrf, callback_url=_callback(params["state"][0])
+        )
+        assert "<strong>Connected</strong>" in html
+    else:
+        assert "<strong>Expiring soon</strong>" in html
+        assert _connection(mongo) == saved
+        responses[REFRESH_CALL] = _reply(ROTATED)
+        live = client.post(
+            "/analyze",
+            data={"source": "live", "num_replacements": 0},
+            base_url=BASE_URL,
+            follow_redirects=True,
+        )
+        assert "Live account (editable squad)" in live.get_data(as_text=True)
+
+
+def test_concurrent_scheduler_and_analysis_share_one_exchange(
+    signed_in: tuple, mongo: Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scheduler, responses, mocked = signed_in
+    _set_connection(mongo, expires_at=1)
+    worker = fpl_account.FPLAccount(CLIENT_ID, REDIRECT_URI, mongo)
+    exchanging, waiting = Event(), Event()
+    read = worker._read_connection
+
+    def observe_claim() -> dict:
+        connection = read()
+        if connection.get("renewal"):
+            waiting.set()
+        return connection
+
+    def rotate() -> dict:
+        exchanging.set()
+        assert waiting.wait(5)
+        return ROTATED
+
+    monkeypatch.setattr(worker, "_read_connection", observe_claim)
+    responses[REFRESH_CALL].json.side_effect = rotate
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        renewal = pool.submit(scheduler.renew_if_due)
+        assert exchanging.wait(5)
+        live = pool.submit(worker.live_snapshot)
+        assert renewal.result(timeout=5) == "FPL access renewed."
+        assert live.result(timeout=5).entry_id == ENTRY
+    assert [call.args for call in mocked.call_args_list] == [REFRESH_CALL, LIVE_CALL]
+    assert mocked.call_args.kwargs["headers"] == {
+        "x-api-authorization": f"Bearer {ROTATED_ACCESS}"
+    }
+
+
+@pytest.mark.parametrize("action", ["disconnect", "replace"])
+def test_disconnect_or_replacement_during_rotation_wins(
+    signed_in: tuple, mongo: Collection, action: str
+) -> None:
+    _, account, responses, mocked = signed_in
+    _set_connection(mongo, expires_at=1)
+    replacement = {"access_token": "new-sign-in-access", "expires_in": 3600}
+
+    def change_connection(method: str, url: str, **kwargs: Any) -> Mock:
+        if (method, url) == REFRESH_CALL:
+            if kwargs["data"]["grant_type"] == "authorization_code":
+                return _reply(replacement)
+            if action == "disconnect":
+                account.disconnect()
+            else:
+                browser = "replacement-browser"
+                account.start(browser)
+                pending = mongo.find_one({"_id": fpl_account.ACCOUNT_ID})["pending"]
+                account.complete(browser, _callback(pending["state"]))
+            return _reply(ROTATED)
+        return responses[method, url]
+
+    mocked.side_effect = change_connection
+    with pytest.raises(fpl_account.AccountAccessError, match="connection changed"):
+        account.live_snapshot()
+    if action == "disconnect":
+        assert mongo.count_documents({}) == 0
+    else:
+        saved = _connection(mongo)
+        assert saved["access_token"] == replacement["access_token"]
+        assert "renewal" not in saved
+        assert "refresh_token" not in saved
+
+
+def test_failed_rotation_commit_never_uses_unpersisted_access(
+    signed_in: tuple, mongo: Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, account, _, mocked = signed_in
+    _set_connection(mongo, expires_at=1)
+    update_one = mongo.update_one
+
+    def fail_commit(match: dict, update: dict, **kwargs: Any) -> Any:
+        if "connection.revision" in update.get("$set", {}):
+            raise AutoReconnect(ROTATED_ACCESS)
+        return update_one(match, update, **kwargs)
+
+    monkeypatch.setattr(mongo, "update_one", fail_commit)
+    with pytest.raises(fpl_account.AccountAccessError, match="could not be confirmed"):
+        account.live_snapshot()
+    assert [call.args for call in mocked.call_args_list] == [REFRESH_CALL]
+    assert _connection(mongo)["access_token"] == ACCESS
+    stale = {"$set": {"connection.renewal.started_at": 1}}
+    update_one({"_id": fpl_account.ACCOUNT_ID}, stale)
+    with pytest.raises(fpl_account.AccountAccessError, match="could not be confirmed"):
+        account.live_snapshot()
+    assert [call.args for call in mocked.call_args_list] == [REFRESH_CALL]
+    assert "<strong>Reconnect needed</strong>" in _home(client)
+
+
+def test_scheduler_is_opt_in_and_does_not_fetch_picks(
+    signed_in: tuple,
+    mongo: Collection,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    _, _, _, mocked = signed_in
+    monkeypatch.setenv("FPL_SCHEDULED_RENEWAL", "0")
+    assert renew_fpl.main() == 0
+    mocked.assert_not_called()
+    monkeypatch.setenv("FPL_SCHEDULED_RENEWAL", "1")
+    assert renew_fpl.main() == 0
+    mocked.assert_not_called()
+    saved = _connection(mongo)
+    _set_connection(mongo, expires_at=1)
+    assert renew_fpl.main() == 0
+    assert [call.args for call in mocked.call_args_list] == [REFRESH_CALL]
+    assert _connection(mongo)["last_synced"] == saved["last_synced"]
+    output = capsys.readouterr()
+    assert "FPL access renewed." in output.out
+    assert not any(value in output.out for value in (ACCESS, REFRESH, ROTATED_ACCESS))

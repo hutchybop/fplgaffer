@@ -17,6 +17,7 @@ from flask import (
 )
 from pymongo import MongoClient, ReadPreference, WriteConcern
 from pymongo.errors import PyMongoError
+from pymongo.read_concern import ReadConcern
 
 from config.fpl_account import (
     ACCOUNT_COLLECTION,
@@ -53,6 +54,7 @@ def init_account(app: Flask, secret: str) -> None:
         )
         database = client.get_default_database(
             read_preference=ReadPreference.PRIMARY,
+            read_concern=ReadConcern("majority"),
             write_concern=WriteConcern(w="majority"),
         )
     except (PyMongoError, ValueError):

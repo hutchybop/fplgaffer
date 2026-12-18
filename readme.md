@@ -172,13 +172,15 @@ To check the deployment:
 2. Open the private HTTPS app. Choose **Connect FPL Account**, then **Open PL
    sign-in in a new tab**. Sign in on the PL tab and copy the full resulting
    address into the FPLGaffer form within 10 minutes. Submit **Verify Connection**.
-   Expect **Connected** and your verified entry ID after the live squad read.
+   Expect **Connected** (or **Expiring soon** for short-lived access) and a
+   **Last synced** time after the live squad read.
 3. Restart the container (`docker compose restart fplgaffer`) and reload the app.
-   Expect the same **Connected** status and entry ID. Optionally, check in Atlas
+   Expect the connection and sync time to survive. Optionally, check in Atlas
    that `fplgaffer.fpl_account` contains one document by checking the collection
    count, without opening or sharing its contents.
-4. Choose **Disconnect**. Expect the entry ID to disappear and **Connect FPL
-   Account** to return (and the Atlas collection count to return to zero).
+4. After the renewal smoke test below, choose **Disconnect**. Expect
+   **Disconnected** and **Connect FPL Account** (and the Atlas collection count
+   to return to zero).
    Run a public analysis with the configured `FPL_TEAM_ID` and open an existing
    report from history. Both should still work.
 
@@ -187,9 +189,60 @@ editable squad again for each report and checks individual options using live
 bank and sale prices. Live reports stay in the app's private report history
 and don't use the AI provider. Choose **Public Team ID** for deadline picks
 and market-price estimates, with an explicit ID or the configured `FPL_TEAM_ID`.
-If live access fails, the app offers **Run with public snapshot**. If the
-saved access token expires, select **Reconnect**. Manual Wildcard requires
-only a budget.
+If live access fails, the app offers **Run with public snapshot**. Manual
+Wildcard requires only a budget.
+
+#### Renewal and reconnect
+
+Live analysis tries to renew access when it is within two minutes of known expiry
+or has already expired, if PL issued a refresh token. It also allows one
+refresh-and-retry when the live squad endpoint rejects the bearer credential.
+**Expiring soon** means access is near expiry or renewal is due; check the card
+for what the app can do next. **Last synced** refers to a successful live squad
+read, so renewal by itself doesn't update it. **Reconnect needed** uses the
+same sign-in flow as the initial connection. Public picks and report history
+are available throughout.
+
+On-demand renewal is the default. To opt in to scheduled renewal, set
+`FPL_SCHEDULED_RENEWAL=1` in the same private configuration and run the
+following command from the app directory. Schedule it from a single scheduler
+outside Gunicorn, with the same Atlas database and OIDC settings as the web app:
+
+```bash
+python -m config.renew_fpl
+```
+
+The command runs once, makes no squad or AI requests, and exits nonzero on
+failure. The scheduler and web workers share a MongoDB renewal claim.
+Credential rotation and claim release are saved together with majority write
+acknowledgment. If PL may have rotated a token but the save could not be
+confirmed, let the store recover and reload. If access is still unconfirmed,
+use **Reconnect**. An interrupted claim becomes **Reconnect needed** after
+90 seconds; the app doesn't try to reuse the potentially spent token. No
+refresh lifetime or perpetual session is guaranteed.
+
+#### Deferred deployment renewal smoke test
+
+1. Follow the private HTTPS and Atlas setup above. Connect using PL and run
+   **Live account** analysis once. Note the **Last synced** time on the home page.
+2. Leave the app idle until reloading the home page shows **Expiring soon**;
+   the card tells you if PL didn't supply a refresh token. If PL doesn't supply
+   an access expiry, run another live analysis after the original credential
+   stops working to exercise the rejection path.
+3. With **Live account** selected, run analysis. If PL supports renewal, expect
+   a report labeled **Live account (editable squad)** without pasting a new
+   callback, and a newer **Last synced** time. Restart the app and repeat a
+   live run to verify it can use the persisted rotation. To check the optional
+   scheduler, run `FPL_SCHEDULED_RENEWAL=1 python -m config.renew_fpl` once in the
+   deployed app environment when renewal is due. Expect `FPL access renewed.`
+   and an unchanged sync time until the next live analysis.
+4. If PL issued no refresh token, let access expire and reload; expect
+   **Reconnect needed**. If PL rejects renewal after issuing a refresh token,
+   expect the same state and **Run with public snapshot** after the failed
+   live run. Confirm public analysis and history still work, then reconnect
+   via the normal PL flow and verify a new live report. Record only whether
+   PL issued a refresh token and whether renewal succeeded. Neither provider
+   behavior has been verified against a real sign-in for this phase.
 
 ---
 

@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 from contextlib import contextmanager
-from typing import Any, Iterator, Tuple
+from typing import Any, Iterator, Optional, Tuple
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
 import requests
@@ -22,8 +22,17 @@ DISCOVERY_URL = f"https://{PL_ORIGIN}/as/.well-known/openid-configuration"
 FPL_API = f"https://{FPL_ORIGIN}/api"
 CALLBACK_PATHS = ("/a/login", "/en/a/login")
 FLOW_TTL = 600
+REFRESH_AHEAD = 120
+RENEWAL_STALE = 90
+RENEWAL_WAIT = 2
 INACTIVE_FLOW = "That sign-in attempt is missing, expired or already used. Start again."
 STORE_UNAVAILABLE = "The private account store is unavailable. Try again."
+RENEWAL_UNAVAILABLE = "Could not renew FPL access. Try again or use public picks."
+RENEWAL_INTERRUPTED = (
+    "FPL renewal could not be confirmed. Reconnect to use Live account."
+)
+SESSION_ENDED = "FPL rejected the saved connection. Reconnect to use Live account."
+CONNECTION_CHANGED = "The FPL connection changed. Try again."
 ACCOUNT_COLLECTION = "fpl_account"
 ACCOUNT_ID = "single-account"
 
@@ -34,6 +43,10 @@ class AccountError(Exception):
 
 class AccountAccessError(AccountError):
     """The saved connection needs to be established again."""
+
+
+class _BearerRejected(Exception):
+    """FPL rejected the credential on a live read."""
 
 
 def _https_url(value: str, host: str) -> SplitResult:
@@ -99,7 +112,8 @@ def _request_json(
     url: str,
     failure: str,
     *,
-    reconnect_on_denial: bool = False,
+    detect_bearer_rejection: bool = False,
+    refreshing: bool = False,
     **kwargs: Any,
 ) -> dict:
     """Read an upstream JSON object, replacing all upstream errors with safe text."""
@@ -107,10 +121,30 @@ def _request_json(
         response = requests.request(
             method, url, allow_redirects=False, timeout=15, **kwargs
         )
-        if reconnect_on_denial and response.status_code in (401, 403):
-            raise AccountAccessError(
-                "FPL rejected the saved connection. Reconnect to use Live account."
-            )
+    except requests.RequestException:
+        raise AccountError(failure) from None
+    try:
+        if detect_bearer_rejection:
+            # A bare 401 rejects the credential; an ordinary 403 does not
+            # indicate expiry. Accept an explicit Bearer invalid_token either way.
+            if response.status_code == 401 or (
+                response.status_code == 403
+                and re.search(
+                    r'^Bearer\s+(?:.*?,\s*)?error\s*=\s*"?invalid_token\b',
+                    response.headers.get("WWW-Authenticate", ""),
+                    re.IGNORECASE,
+                )
+            ):
+                raise _BearerRejected
+        if refreshing and response.status_code in (400, 401):
+            error = response.json()
+            if isinstance(error, dict) and error.get("error") in (
+                "invalid_grant",
+                "invalid_client",
+                "unauthorized_client",
+                "unsupported_grant_type",
+            ):
+                raise AccountAccessError(SESSION_ENDED)
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError
@@ -119,7 +153,67 @@ def _request_json(
             raise ValueError
         return data
     except (requests.RequestException, ValueError):
+        if refreshing and response.status_code == 200:
+            raise AccountAccessError(RENEWAL_INTERRUPTED) from None
         raise AccountError(failure) from None
+
+
+def _token_fields(payload: dict, started_at: float, failure: AccountError) -> dict:
+    """Keep only validated credential fields and an optional expiry."""
+    access = payload.get("access_token")
+    refresh = payload.get("refresh_token")
+    lifetime = payload.get("expires_in")
+    if not isinstance(access, str) or not re.fullmatch(r"[!-~]+", access):
+        raise failure
+    fields = {
+        "access_token": access,
+        "expires_at": (
+            started_at + lifetime
+            if type(lifetime) is int and 0 <= lifetime < 2**53
+            else None
+        ),
+    }
+    if "refresh_token" in payload:
+        if not isinstance(refresh, str) or not re.fullmatch(r"[!-~]+", refresh):
+            raise failure
+        fields["refresh_token"] = refresh
+    return fields
+
+
+def _due(connection: dict, now: float) -> bool:
+    """Check the local pre-expiry window; unknown expiry relies on FPL rejection."""
+    expiry = connection.get("expires_at")
+    return expiry is not None and expiry <= now + REFRESH_AHEAD
+
+
+def _connection_filter(connection: dict) -> dict:
+    """Fence writes by sign-in and credential revision, including Phase 1 records."""
+    return {
+        "_id": ACCOUNT_ID,
+        "connection": {"$exists": True},
+        "connection.generation": connection.get("generation"),
+        "connection.revision": connection.get("revision"),
+    }
+
+
+def _oidc_endpoints(failure: str) -> Tuple[str, str]:
+    """Resolve PL endpoints from discovery and enforce the expected HTTPS origin."""
+    discovery = _request_json("GET", DISCOVERY_URL, failure)
+    try:
+        authorize = discovery["authorization_endpoint"]
+        token = discovery["token_endpoint"]
+        for endpoint in (authorize, token):
+            _validate_endpoint(endpoint)
+    except (KeyError, ValueError):
+        raise AccountError(failure) from None
+    return authorize, token
+
+
+def _validate_endpoint(endpoint: str) -> None:
+    """Never send credentials to a different origin, query or fragment."""
+    url = _https_url(endpoint, PL_ORIGIN)
+    if not url.path.startswith("/as/") or "?" in endpoint or "#" in endpoint:
+        raise ValueError
 
 
 class FPLAccount:
@@ -148,9 +242,13 @@ class FPLAccount:
                 collection.find_one(
                     {"_id": ACCOUNT_ID},
                     {
-                        "connection.entry_id": 1,
                         "connection.expires_at": 1,
                         "connection.last_synced": 1,
+                        "connection.client_id": 1,
+                        "connection.redirect_uri": 1,
+                        "connection.renewal.started_at": 1,
+                        "connection.reconnect_needed": 1,
+                        "connection.refresh_token": 1,
                         "pending.browser": 1,
                         "pending.client_id": 1,
                         "pending.redirect_uri": 1,
@@ -170,14 +268,38 @@ class FPLAccount:
                 pending = {}
         connection = document.get("connection", {})
         expires_at = connection.get("expires_at")
+        notice = None
+        if not connection:
+            state = "Disconnected"
+        elif self._settings_changed(connection) or connection.get("reconnect_needed"):
+            state = "Reconnect needed"
+        elif self._renewal_stale(connection, now):
+            state, notice = "Reconnect needed", RENEWAL_INTERRUPTED
+        elif (
+            expires_at is not None
+            and expires_at <= now
+            and not connection.get("refresh_token")
+        ):
+            state = "Reconnect needed"
+        elif _due(connection, now):
+            state = "Expiring soon"
+            notice = (
+                "Reconnect when access expires; PL did not provide a refresh token."
+                if not connection.get("refresh_token")
+                else "The next live analysis will try to renew saved access."
+            )
+        else:
+            state = "Connected"
         same_attempt = (
             pending.get("browser") == browser
             and pending.get("client_id") == self.client_id
             and pending.get("redirect_uri") == self.redirect_uri
         )
         return {
-            "entry_id": connection.get("entry_id"),
-            "expired": expires_at is not None and expires_at <= now,
+            "state": state,
+            "notice": notice,
+            "has_connection": bool(connection),
+            "live_available": state in ("Connected", "Expiring soon"),
             "last_synced": connection.get("last_synced"),
             "authorize_url": pending.get("authorize_url") if same_attempt else None,
         }
@@ -185,20 +307,7 @@ class FPLAccount:
     def start(self, browser: str) -> None:
         """Create a fresh, short-lived PKCE transaction for this browser."""
         failure = "Premier League sign-in is unavailable. Try again."
-        discovery = _request_json("GET", DISCOVERY_URL, failure)
-        try:
-            authorize = discovery["authorization_endpoint"]
-            token_endpoint = discovery["token_endpoint"]
-            for endpoint in (authorize, token_endpoint):
-                url = _https_url(endpoint, PL_ORIGIN)
-                if (
-                    not url.path.startswith("/as/")
-                    or "?" in endpoint
-                    or "#" in endpoint
-                ):
-                    raise ValueError
-        except (KeyError, ValueError):
-            raise AccountError(failure) from None
+        authorize, token_endpoint = _oidc_endpoints(failure)
 
         verifier = secrets.token_urlsafe(64)
         challenge = (
@@ -271,6 +380,7 @@ class FPLAccount:
         flow = claimed["pending"]
 
         failure = "Could not complete Premier League sign-in. Start again."
+        started_at = time.time()
         tokens = _request_json(
             "POST",
             flow["token_endpoint"],
@@ -283,28 +393,16 @@ class FPLAccount:
                 "code_verifier": flow["verifier"],
             },
         )
-        access = tokens.get("access_token")
-        refresh = tokens.get("refresh_token")
-        if (
-            not isinstance(access, str)
-            or not re.fullmatch(r"[!-~]+", access)
-            or (refresh is not None and (not isinstance(refresh, str) or not refresh))
-        ):
-            raise AccountError(failure)
-        lifetime = tokens.get("expires_in")
-        expires_at = (
-            int(time.time()) + lifetime
-            if type(lifetime) is int and 0 <= lifetime < 2**53
-            else None
-        )
-        snapshot = self._verify_entry(access)
+        credentials = _token_fields(tokens, started_at, AccountError(failure))
+        snapshot = self._verify_entry(credentials["access_token"])
 
         connection = {
+            **credentials,
             "entry_id": snapshot.entry_id,
-            "access_token": access,
-            "refresh_token": refresh,
-            "expires_at": expires_at,
             "client_id": flow["client_id"],
+            "redirect_uri": flow["redirect_uri"],
+            "token_endpoint": flow["token_endpoint"],
+            "generation": secrets.token_hex(16),
             "last_synced": snapshot.fetched_at,
         }
         with self._store() as collection:
@@ -340,14 +438,14 @@ class FPLAccount:
         access: str,
         failure: str,
         *,
-        reconnect_on_denial: bool = False,
+        detect_bearer_rejection: bool = False,
     ) -> SquadSnapshot:
         """Read and normalize the editable squad for a verified entry."""
         team = _request_json(
             "GET",
             f"{FPL_API}/my-team/{entry}/",
             failure,
-            reconnect_on_denial=reconnect_on_denial,
+            detect_bearer_rejection=detect_bearer_rejection,
             headers={"x-api-authorization": f"Bearer {access}"},
         )
         try:
@@ -355,42 +453,201 @@ class FPLAccount:
         except InvalidSquad:
             raise AccountError(failure) from None
 
-    def live_snapshot(self) -> SquadSnapshot:
-        """Fetch fresh picks without re-reading /me/ or changing FPL state."""
+    def _read_connection(self) -> Optional[dict]:
+        """Read the current connection from the primary."""
         with self._store() as collection:
             saved = collection.find_one({"_id": ACCOUNT_ID}, {"connection": 1})
-        connection = (saved or {}).get("connection")
+        return (saved or {}).get("connection")
+
+    def _settings_changed(self, connection: dict) -> bool:
+        """Recognize saved settings, allowing records predating redirect storage."""
+        return (
+            connection["client_id"] != self.client_id
+            or connection.get("redirect_uri", self.redirect_uri) != self.redirect_uri
+        )
+
+    @staticmethod
+    def _renewal_stale(connection: dict, now: float) -> bool:
+        """Recognize a potentially spent refresh token after an interrupted renewal."""
+        renewal = connection.get("renewal")
+        return renewal is not None and renewal["started_at"] + RENEWAL_STALE <= now
+
+    def _require_access(self, connection: Optional[dict]) -> None:
+        """Reject a missing or unusable saved session with fixed recovery text."""
         if not connection:
             raise AccountAccessError("Connect your FPL account to use Live account.")
-
-        expires_at = connection.get("expires_at")
-        if expires_at is not None and expires_at <= time.time():
-            raise AccountAccessError("Saved FPL access expired. Reconnect to use it.")
-        if connection["client_id"] != self.client_id:
+        if self._settings_changed(connection):
             raise AccountAccessError(
                 "FPL sign-in settings changed. Reconnect to use it."
             )
+        if connection.get("reconnect_needed"):
+            raise AccountAccessError(SESSION_ENDED)
+        if self._renewal_stale(connection, time.time()):
+            raise AccountAccessError(RENEWAL_INTERRUPTED)
 
-        entry = connection["entry_id"]
-        access = connection["access_token"]
-        snapshot = self._request_squad(
-            entry,
-            access,
-            "Could not read the live FPL squad. Try again or use public picks.",
-            reconnect_on_denial=True,
-        )
+    def _reject_connection(self, match: dict) -> None:
+        """Record definitive session loss while preserving the last sync timestamp."""
         with self._store() as collection:
             result = collection.update_one(
+                match,
                 {
-                    "_id": ACCOUNT_ID,
-                    "connection.entry_id": entry,
-                    "connection.access_token": access,
-                    "connection.client_id": self.client_id,
+                    "$set": {"connection.reconnect_needed": True},
+                    "$unset": {
+                        "connection.renewal": "",
+                        "connection.access_token": "",
+                        "connection.refresh_token": "",
+                    },
                 },
+            )
+        if not result.matched_count:
+            raise AccountAccessError(CONNECTION_CHANGED)
+
+    def _renew(self, observed: dict, *, after_rejection: bool = False) -> dict:
+        """Reuse a worker's rotation or atomically claim the right to renew."""
+        wait_until = time.monotonic() + RENEWAL_WAIT
+        connection = observed
+        while True:
+            if not connection or connection.get("generation") != observed.get(
+                "generation"
+            ):
+                raise AccountAccessError(CONNECTION_CHANGED)
+            self._require_access(connection)
+            now = time.time()
+            match = {
+                **_connection_filter(connection),
+                "connection.renewal": {"$exists": False},
+                "connection.reconnect_needed": {"$exists": False},
+            }
+            if not connection.get("renewal"):
+                if connection.get("revision") != observed.get("revision"):
+                    return connection
+                forced = after_rejection
+                if not forced and not _due(connection, now):
+                    return connection
+                if not connection.get("refresh_token"):
+                    if forced:
+                        self._reject_connection(match)
+                        raise AccountAccessError(SESSION_ENDED)
+                    if connection["expires_at"] <= now:
+                        raise AccountAccessError(
+                            "Saved FPL access expired. Reconnect to use it."
+                        )
+                    return connection
+                claim = {"owner": secrets.token_hex(16), "started_at": now}
+                with self._store() as collection:
+                    result = collection.update_one(
+                        match, {"$set": {"connection.renewal": claim}}
+                    )
+                if result.matched_count:
+                    return self._exchange_refresh(connection, claim["owner"])
+            if time.monotonic() >= wait_until:
+                raise AccountError("FPL access is being renewed. Try again shortly.")
+            time.sleep(0.1)
+            connection = self._read_connection()
+
+    def _exchange_refresh(self, connection: dict, owner: str) -> dict:
+        """Exchange once, then durably commit the new credentials under the claim."""
+        match = {**_connection_filter(connection), "connection.renewal.owner": owner}
+        try:
+            endpoint = connection.get("token_endpoint")
+            if endpoint is None:
+                _, endpoint = _oidc_endpoints(RENEWAL_UNAVAILABLE)
+            try:
+                _validate_endpoint(endpoint)
+            except ValueError:
+                raise AccountAccessError(RENEWAL_INTERRUPTED) from None
+            started_at = time.time()
+            payload = _request_json(
+                "POST",
+                endpoint,
+                RENEWAL_UNAVAILABLE,
+                refreshing=True,
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": self.client_id,
+                    "refresh_token": connection["refresh_token"],
+                },
+            )
+            updates = _token_fields(
+                payload, started_at, AccountAccessError(RENEWAL_INTERRUPTED)
+            )
+        except AccountAccessError:
+            self._reject_connection(match)
+            raise
+        except AccountError:
+            with self._store() as collection:
+                collection.update_one(match, {"$unset": {"connection.renewal": ""}})
+            raise
+
+        updates.update(token_endpoint=endpoint, revision=owner)
+        try:
+            result = self.collection.update_one(
+                match,
+                {
+                    "$set": {
+                        f"connection.{field}": value for field, value in updates.items()
+                    },
+                    "$unset": {"connection.renewal": ""},
+                },
+            )
+        except PyMongoError:
+            # The write may have succeeded. Leave the claim in place if it didn't:
+            # the previously saved refresh token may already have been spent.
+            raise AccountAccessError(RENEWAL_INTERRUPTED) from None
+        if not result.matched_count:
+            raise AccountAccessError(CONNECTION_CHANGED)
+        return {**connection, **updates}
+
+    def renew_if_due(self) -> str:
+        """Run the same on-demand renewal check without reading the squad."""
+        connection = self._read_connection()
+        if connection is None:
+            return "Disconnected"
+        self._require_access(connection)
+        renewed = self._renew(connection)
+        if renewed.get("revision") != connection.get("revision"):
+            return "FPL access renewed."
+        return "No FPL renewal performed."
+
+    def live_snapshot(self) -> SquadSnapshot:
+        """Fetch the live squad, allowing one refresh-and-retry on bearer rejection."""
+        connection = self._read_connection()
+        self._require_access(connection)
+        connection = self._renew(connection)
+
+        def read_squad(current: dict) -> SquadSnapshot:
+            return self._request_squad(
+                current["entry_id"],
+                current["access_token"],
+                "Could not read the live FPL squad. Try again or use public picks.",
+                detect_bearer_rejection=True,
+            )
+
+        try:
+            snapshot = read_squad(connection)
+        except _BearerRejected:
+            connection = self._renew(connection, after_rejection=True)
+            try:
+                snapshot = read_squad(connection)
+            except _BearerRejected:
+                self._reject_connection(
+                    {
+                        **_connection_filter(connection),
+                        "connection.renewal": {"$exists": False},
+                    }
+                )
+                raise AccountAccessError(SESSION_ENDED) from None
+
+        # A concurrent rotation of this sign-in does not invalidate a good read.
+        match = _connection_filter(connection)
+        del match["connection.revision"]
+        with self._store() as collection:
+            result = collection.update_one(
+                match,
                 {"$max": {"connection.last_synced": snapshot.fetched_at}},
             )
         if not result.matched_count:
-            raise AccountAccessError("The FPL connection changed. Try again.")
+            raise AccountAccessError(CONNECTION_CHANGED)
         return snapshot
 
     def cancel(self, browser: str) -> None:

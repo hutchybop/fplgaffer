@@ -32,12 +32,12 @@
                     <div class="mb-3" id="sourceField">
                         <label class="form-label" for="sourceSelect">Squad source</label>
                         <select name="source" id="sourceSelect" class="form-select" onchange="updateAnalysisFields()">
-                            <option value="live" {% if not account.entry_id %}disabled{% elif not live_error %}selected{% endif %}>Live account</option>
-                            <option value="public" {% if live_error or not account.entry_id %}selected{% endif %}>Public Team ID</option>
+                            <option value="live" {% if not account.live_available %}disabled{% elif not live_error %}selected{% endif %}>Live account</option>
+                            <option value="public" {% if live_error or not account.live_available %}selected{% endif %}>Public Team ID</option>
                         </select>
-                        <div class="form-text" id="liveSourceHint" {% if live_error or not account.entry_id %}hidden{% endif %}>Uses the verified account's editable squad and live bank.</div>
+                        <div class="form-text" id="liveSourceHint" {% if live_error or not account.live_available %}hidden{% endif %}>Uses the verified account's editable squad and live bank.</div>
                     </div>
-                    <div class="mb-3" id="entryField" {% if account.entry_id and not live_error %}hidden{% endif %}>
+                    <div class="mb-3" id="entryField" {% if account.live_available and not live_error %}hidden{% endif %}>
                         <label class="form-label" for="teamId">Public Team ID</label>
                         <input type="text" name="team_id" id="teamId" class="form-control" inputmode="numeric" maxlength="16" value="{{ team_id }}" placeholder="Leave empty to use configured ID">
                         <div class="form-text">Uses deadline picks, the deadline bank, and market-price estimates.</div>

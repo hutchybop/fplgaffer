@@ -9,14 +9,14 @@
             <p>{{ account.error }}</p>
             <p class="mb-0">Public analysis is available below.</p>
         {% else %}
-            {% if account.entry_id %}
-                <p><strong>Connected</strong> · Entry ID {{ account.entry_id }}</p>
-                {% if account.expired %}
-                    <p>Saved access has expired. Reconnect to verify the live squad again.</p>
-                {% endif %}
-                {% if account.last_synced %}
-                    <p>Last synced: {{ account.last_synced }}</p>
-                {% endif %}
+            <p><strong>{{ account.state }}</strong></p>
+            {% if account.state == "Reconnect needed" %}
+                <p>{{ account.notice or "Use Reconnect to sign in again, or continue with public picks." }}</p>
+            {% elif account.notice %}
+                <p>{{ account.notice }}</p>
+            {% endif %}
+            {% if account.last_synced %}
+                <p>Last synced: {{ account.last_synced }}</p>
             {% endif %}
             {% if account.authorize_url %}
                 <ol>
@@ -37,10 +37,10 @@
             <form action="{{ url_for('fpl_account.change_account', action='start') }}" method="POST" class="d-inline">
                 <input type="hidden" name="csrf" value="{{ account.csrf }}">
                 <button class="btn btn-outline-primary" type="submit">
-                    {% if account.authorize_url %}Start Again{% elif account.entry_id %}Reconnect{% else %}Connect FPL Account{% endif %}
+                    {% if account.authorize_url %}Start Again{% elif account.has_connection %}Reconnect{% else %}Connect FPL Account{% endif %}
                 </button>
             </form>
-            {% if account.entry_id %}
+            {% if account.has_connection %}
                 <form action="{{ url_for('fpl_account.change_account', action='disconnect') }}" method="POST" class="d-inline">
                     <input type="hidden" name="csrf" value="{{ account.csrf }}">
                     <button class="btn btn-outline-danger" type="submit">Disconnect</button>
