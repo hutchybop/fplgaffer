@@ -125,7 +125,7 @@ Set these in the operator's `.env`, then recreate the container to load them:
 ```dotenv
 FPL_OIDC_CLIENT_ID=bfcbaf69-aade-4c1b-8f00-c1cb8a193030
 FPL_OIDC_REDIRECT_URI=https://fantasy.premierleague.com/a/login
-MONGODB_URI=mongodb+srv://USER_NAME:PASSWORD@CLUSTER.mongodb.net/fplgaffer?retryWrites=true&w=majority&appName=DB_NAME"
+MONGODB_URI="mongodb+srv://USER_NAME:PASSWORD@CLUSTER.mongodb.net/fplgaffer?retryWrites=true&w=majority&appName=DB_NAME"
 ```
 
 Set `SECRET_KEY` to a stable, private random value of at least 32 characters
@@ -187,11 +187,15 @@ To check the deployment:
 Weekly analysis defaults to **Live account** when connected. It reads the
 editable squad again for each report and compares holding with
 [free transfer bundles](docs/FREE_TRANSFERS.md) when the remaining allowance,
-bank and sale prices are known. Live reports stay in the app's private report
+bank and sale prices are known. The weekly report also shows
+[chip availability, scores and play/hold rationale](docs/CHIP_ADVICE.md),
+including Free Hit and Wildcard scenarios when the inputs are sufficient.
+Live reports stay in the app's private report
 history. Optional AI commentary uses validated option IDs and football
 projections without sending credentials, entry IDs or account finances.
 Choose **Public Team ID** for deadline picks and hypothetical individual
-replacements, with an explicit ID or the configured `FPL_TEAM_ID`.
+replacements, with an explicit ID or the configured `FPL_TEAM_ID`. Public
+reports show unknown chip availability and leave out chip scores.
 If live access fails, the app offers **Run with public snapshot**. Manual
 Wildcard requires only a budget.
 
