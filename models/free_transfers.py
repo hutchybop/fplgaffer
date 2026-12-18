@@ -1,4 +1,4 @@
-"""Score weekly free transfers from a fixed baseline XI."""
+"""Score weekly free and paid transfers from a fixed baseline XI."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -9,6 +9,8 @@ from models.squad_snapshot import SquadSnapshot
 
 MAX_FREE_TRANSFERS = 5
 WEEKLY_TRANSFER_CAP = 20
+SEASON_HIT_COST = 4
+MAX_PAID_MOVES = 2
 CLUB_CAP = 3
 PROJECTED_BUYS = 8
 CHEAP_BUYS = 4
@@ -88,6 +90,30 @@ class FreeTransferPlan:
     def gain(self, bundle: TransferBundle) -> float:
         return round(bundle.projected_points - self.hold.projected_points, 4)
 
+    @property
+    def best_no_hit(self) -> TransferBundle:
+        """Prefer Hold on ties, then the first (fewest moves) free option."""
+        return max((self.hold, *self.bundles), key=lambda b: b.projected_points)
+
+
+@dataclass(frozen=True)
+class PaidTransferOption:
+    bundle: TransferBundle
+    gross_gain: float
+    incremental_cost: int
+
+    @property
+    def net_gain(self) -> float:
+        return round(self.gross_gain - self.incremental_cost, 4)
+
+
+@dataclass(frozen=True)
+class PaidTransferPlan:
+    baseline: TransferBundle
+    options: Tuple[PaidTransferOption, ...]  # Ranked by net gain, then fewer moves.
+    incurred_cost: Optional[int] = None
+    notice: str = ""
+
 
 @dataclass(frozen=True)
 class _Candidate:
@@ -147,6 +173,7 @@ def _search(
     projections: Dict[int, lineup.PlayerProjection],
     bank: int,
     max_moves: int,
+    free_moves: int,
 ) -> Tuple[TransferBundle, ...]:
     clubs = {
         player_id: player["team"]
@@ -195,6 +222,7 @@ def _search(
             sorted(legal, key=lambda c: (-c.points, -c.bank))[:OPTIONS_PER_SIZE],
             start=1,
         ):
+            prefix = "FT" if size <= free_moves else "Hit"
             outgoing = sorted(
                 candidate.sold, key=lambda p: (projections[p].position, p)
             )
@@ -203,7 +231,7 @@ def _search(
             )
             bundles.append(
                 TransferBundle(
-                    f"FT-{size}-{rank}",
+                    f"{prefix}-{size}-{rank}",
                     tuple(zip(outgoing, incoming)),
                     candidate.points,
                     candidate.bank,
@@ -220,12 +248,95 @@ def plan_free_transfers(
     fixtures: Iterable[dict],
 ) -> FreeTransferPlan:
     """Compare holding with affordable bundles using the baseline XI's sale pool."""
+    free, _ = plan_weekly_transfers(
+        snapshot, baseline, elements, target_event, fixtures, include_paid=False
+    )
+    return free
+
+
+def plan_weekly_transfers(
+    snapshot: SquadSnapshot,
+    baseline: lineup.LineupRecommendation,
+    elements: Iterable[dict],
+    target_event: dict,
+    fixtures: Iterable[dict],
+    *,
+    include_paid: bool = True,
+) -> Tuple[FreeTransferPlan, Optional[PaidTransferPlan]]:
+    """Run one search and compare the paid sizes against the best no-hit score."""
     allowance = free_allowance(snapshot, target_event)
     hold = TransferBundle("Hold", (), baseline.projected_points, snapshot.bank)
-    if not allowance.remaining:
-        return FreeTransferPlan(allowance, hold, ())
+    transfers = snapshot.transfers
+    free_moves = allowance.remaining or 0
+    max_moves = free_moves
+    incurred = None
+    paid_notice = ""
+    assess_paid = include_paid and snapshot.source == "live"
+    if assess_paid:
+        if (
+            allowance.remaining is None
+            or transfers.made is None
+            or transfers.limit is None
+        ):
+            paid_notice = f"Paid transfers unavailable. {allowance.note}"
+        elif transfers.status != "cost":
+            paid_notice = "FPL has not confirmed that this window allows paid moves."
+        elif transfers.cost != SEASON_HIT_COST:
+            paid_notice = (
+                "The live points cost per extra transfer could not be confirmed."
+            )
+        else:
+            incurred = max(0, transfers.made - transfers.limit) * SEASON_HIT_COST
+            max_moves = min(
+                free_moves + MAX_PAID_MOVES, WEEKLY_TRANSFER_CAP - transfers.made
+            )
+            if max_moves == free_moves:
+                paid_notice = "The gameweek transfer cap has been reached."
+
+    bundles, notice = _legal_bundles(
+        snapshot, baseline, elements, target_event, fixtures, max_moves, free_moves
+    )
+    free = FreeTransferPlan(
+        allowance,
+        hold,
+        tuple(b for b in bundles if b.transfer_count <= free_moves),
+        notice,
+    )
+    if not assess_paid:
+        return free, None
+
+    no_hit = free.best_no_hit
+    paid = [
+        PaidTransferOption(
+            bundle,
+            round(bundle.projected_points - no_hit.projected_points, 4),
+            (bundle.transfer_count - free_moves) * SEASON_HIT_COST,
+        )
+        for bundle in bundles
+        if bundle.transfer_count > free_moves
+    ]
+    return free, PaidTransferPlan(
+        no_hit,
+        tuple(sorted(paid, key=lambda option: -option.net_gain)),
+        incurred,
+        paid_notice,
+    )
+
+
+def _legal_bundles(
+    snapshot: SquadSnapshot,
+    baseline: lineup.LineupRecommendation,
+    elements: Iterable[dict],
+    target_event: dict,
+    fixtures: Iterable[dict],
+    max_moves: int,
+    free_moves: int,
+) -> Tuple[Tuple[TransferBundle, ...], str]:
+    """Prepare a shared legal squad search for each requested transfer count."""
+    if not max_moves:
+        return (), ""
     if snapshot.bank is None:
-        return FreeTransferPlan(allowance, hold, (), "Live bank unavailable.")
+        return (), "Live bank unavailable."
 
     owned = frozenset(snapshot.player_ids)
     players = {player["id"]: player for player in elements}
@@ -233,9 +344,7 @@ def plan_free_transfers(
         type(players[p].get("team")) is not int or players[p]["team"] <= 0
         for p in owned
     ):
-        return FreeTransferPlan(
-            allowance, hold, (), "Owned-player club data is incomplete."
-        )
+        return (), "Owned-player club data is incomplete."
 
     starter_ids = set(baseline.starter_ids)
     sales = {
@@ -244,9 +353,7 @@ def plan_free_transfers(
         if pick.player_id in starter_ids and pick.selling_price is not None
     }
     if not sales:
-        return FreeTransferPlan(
-            allowance, hold, (), "Live sale prices unavailable for the starting XI."
-        )
+        return (), "Live sale prices unavailable for the starting XI."
     notice = (
         "Excluded starters without a live sale price."
         if len(sales) < len(starter_ids)
@@ -254,6 +361,12 @@ def plan_free_transfers(
     )
     projections = lineup.project_players(players.values(), target_event, fixtures)
     bundles = _search(
-        owned, sales, players, projections, snapshot.bank, allowance.remaining
+        owned,
+        sales,
+        players,
+        projections,
+        snapshot.bank,
+        min(max_moves, len(sales)),
+        free_moves,
     )
-    return FreeTransferPlan(allowance, hold, bundles, notice)
+    return bundles, notice

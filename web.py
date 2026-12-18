@@ -20,7 +20,13 @@ from flask import (
 
 load_dotenv()
 
-from ai import ai_advisor, ai_prompt, free_transfer_advice, wildcard_validator
+from ai import (
+    ai_advisor,
+    ai_prompt,
+    free_transfer_advice,
+    paid_transfer_advice,
+    wildcard_validator,
+)
 from config import constants, settings
 from config.account_views import account_card, init_account, private_account_response
 from config.fpl_account import AccountAccessError, AccountError
@@ -151,7 +157,7 @@ def run_analysis(
         lineup_report.write_lineup(output, baseline, unavailable_reason)
         elements = bootstrap_data["elements"]
         if baseline:
-            plan = free_transfers.plan_free_transfers(
+            plan, paid = free_transfers.plan_weekly_transfers(
                 snapshot, baseline, elements, next_event, fixtures
             )
             names = {
@@ -162,6 +168,11 @@ def run_analysis(
             free_transfer_report.write_comparison(
                 output, plan, target_gw, names, explanation
             )
+            if paid is not None:
+                hit_explanation = paid_transfer_advice.explain(paid, target_gw, names)
+                free_transfer_report.write_paid_comparison(
+                    output, paid, target_gw, names, hit_explanation
+                )
 
         write(f"\n{'=' * 60}")
         write(f"TRANSFER MODE ({format_date.format_date_with_ordinal()})")
@@ -818,9 +829,10 @@ def view_report(filename: str) -> Response:
         details = header.splitlines()[1:]
     lineup_section, content = lineup_report.extract_lineup(content)
     free_section, content = free_transfer_report.extract_comparison(content)
+    paid_section, content = free_transfer_report.extract_paid_comparison(content)
     sections = parse_report_content(content)
     sections = [
-        section for section in (lineup_section, free_section) if section
+        section for section in (lineup_section, free_section, paid_section) if section
     ] + sections
     display_name = format_report_name(filename)
     return private_account_response(

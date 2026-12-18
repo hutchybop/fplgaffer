@@ -285,7 +285,13 @@ def test_live_report_with_mocked_upstream_and_ai(
     assert "Mock P03 → Mock P21; Mock P08 → Mock P22" in comparison
 
     assert (expected in html) if expected else "AI pick:" not in html
-    args = ai.call_args.args
+    (args,) = [
+        call.args
+        for call in ai.call_args_list
+        if call.args[1].startswith(
+            "You assess Fantasy Premier League free transfer bundles."
+        )
+    ]
     payload = json.loads(args[0])
     assert {option["option_id"] for option in payload["options"]} >= {"Hold", "FT-2-1"}
     assert {key for option in payload["options"] for key in option} == {

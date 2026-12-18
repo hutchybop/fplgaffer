@@ -1,8 +1,30 @@
-import textwrap
+import json
 import re
+import textwrap
+from typing import Optional
 
 #  Local imports
-from config import constants
+from config import constants, settings
+
+
+def request_transfer_selection(payload: dict, prompt: str) -> Optional[dict]:
+    """Request a strict option/reason selection without surfacing provider errors."""
+    try:
+        available, client = settings.ai_client()
+        if not available or not client:
+            return None
+        response = ai_fpl_helper(
+            json.dumps(payload, ensure_ascii=False),
+            prompt,
+            client.with_options(timeout=8.0, max_retries=0),
+            available,
+        )
+        selection = json.loads(response)
+    except Exception:
+        return None
+    if isinstance(selection, dict) and selection.keys() == {"option_id", "reason"}:
+        return selection
+    return None
 
 
 def _extract_responses_text(resp):

@@ -1,4 +1,4 @@
-# Weekly free transfers
+# Weekly transfer comparisons
 
 The report compares holding the current squad with up to three bundles per
 transfer count, from one to the confirmed remaining allowance. It scores
@@ -48,12 +48,40 @@ The search is approximate and can miss the best bundle or a feasible size.
 `models.free_transfers.plan_free_transfers` returns the Hold score and scored
 bundles with same-position `(out_id, in_id)` pairs and the resulting bank.
 `FreeTransferPlan.gain()` is relative to Hold. Option IDs are local to the report;
-they are not FPL IDs. Future comparisons should use the same baseline XI
-and scoring horizon for both free and paid options. The optional AI receives
+they are not FPL IDs. The optional free-transfer AI receives
 only report-local option IDs, public player names and projections. Account
 identifiers, sale prices, bank balances, credentials and provider errors stay
 out of the prompt. The application renders its own explanation for a validated
 AI selection; the table is independent of AI availability.
+
+## Paid transfers
+
+`models.free_transfers.plan_weekly_transfers` returns the free plan and a paid
+assessment (`None` for public snapshots). Both reuse the same baseline XI,
+eligibility, budget checks and gameweek projection. The search extends the free
+allowance by up to two moves, without exceeding 20 transfers including moves
+already made. The best no-hit alternative is the top-scoring option among Hold
+and free bundles, with Hold preferred on ties. Paid options are ranked by net
+gain, preferring fewer moves on ties.
+
+The [FPL rules](https://fantasy.premierleague.com/en/help/rules) specify a
+four-point charge per additional move. In live `/my-team` data the planner
+treats `cost` as a rate, not the total already incurred. Because the endpoint
+is undocumented, paid advice requires a matched ordinary `cost` window and a
+live rate matching the published rule. `limited` still supports a free
+assessment, but is insufficient to confirm eligibility for paid moves.
+
+The estimated points already incurred are `max(0, made - limit) × rate`.
+They apply to every scenario and are shown separately. A paid option's gross
+gain is its projected XI score minus the best no-hit XI score. Its net gain
+deducts only `max(0, proposed moves - free moves remaining) × rate` from
+that gross gain. A hit must project a positive net gain to beat the no-hit
+plan; the margin is an estimate, and excludes future-week effects.
+
+The paid prompt is separate and receives validated options with their
+computed scores and comparisons. Remaining bank, account identifiers, and
+already-incurred points are excluded. The comparison remains available with
+AI disabled or on an invalid response.
 
 ## Deferred deployment verification
 
@@ -71,9 +99,16 @@ deadline and privately check a starter's sale price and the current bank.
 Select **Live account → Run Analysis** in FPLGaffer. In an ordinary transfer
 window, expect the allowance to match FPL, the outgoing names to all be in the
 displayed Starting XI, and each bank left to equal the starting bank plus
-sale proceeds minus purchases. With zero free transfers, expect only Hold.
+sale proceeds minus purchases. With zero free transfers, expect only Hold in
+the free comparison.
 With an already active/pending transfer chip or an unlimited window, expect an
-explicit status and no ordinary free bundles. No FPL changes are needed.
+explicit status and no ordinary transfer bundles. No FPL changes are needed.
+In an ordinary window with paid options, compare the paid row's XI projection
+against the stated best no-hit projection. Expect the difference to equal the
+gross gain and subtract only four points per proposed move above the remaining
+allowance. If FPL already shows a points hit this week, compare it with the
+separate incurred figure. Where feasible, repeat against the same snapshot with
+`ZEN_API_KEY` omitted; expect identical numbers and no AI hit assessment.
 Then run **Public Team ID** and reopen an older report from history. Expect
 hypothetical individual replacements only in public mode and the older report
 to remain readable.

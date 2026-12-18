@@ -74,7 +74,7 @@ class Chip:
 
 @dataclass(frozen=True)
 class TransferMetadata:
-    """Reported FPL fields; limit and made are not interpreted as free transfers."""
+    """Raw transfer fields: live cost is a rate, public cost is a past deduction."""
 
     limit: Optional[int]
     made: Optional[int]

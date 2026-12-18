@@ -1,10 +1,8 @@
 """Optional, constrained AI commentary on locally validated football options."""
 
-import json
 from typing import Optional
 
 from ai import ai_advisor
-from config import settings
 from models.free_transfers import FreeTransferPlan
 
 FREE_TRANSFER_PROMPT = """You assess Fantasy Premier League free transfer bundles.
@@ -36,20 +34,8 @@ def explain(plan: FreeTransferPlan, gameweek: int, names: dict) -> Optional[str]
             for bundle in options
         ],
     }
-    try:
-        available, client = settings.ai_client()
-        if not available or not client:
-            return None
-        response = ai_advisor.ai_fpl_helper(
-            json.dumps(payload, ensure_ascii=False),
-            FREE_TRANSFER_PROMPT,
-            client.with_options(timeout=8.0, max_retries=0),
-            available,
-        )
-        selection = json.loads(response)
-    except Exception:
-        return None
-    if not isinstance(selection, dict) or selection.keys() != {"option_id", "reason"}:
+    selection = ai_advisor.request_transfer_selection(payload, FREE_TRANSFER_PROMPT)
+    if selection is None:
         return None
     selected = next(
         (bundle for bundle in options if bundle.option_id == selection["option_id"]),
