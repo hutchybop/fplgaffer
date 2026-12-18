@@ -50,6 +50,7 @@ class Chip:
     start_event: Optional[int]
     stop_event: Optional[int]
     played_by_entry: Optional[Tuple[int, ...]]
+    is_pending: bool = False
 
     @classmethod
     def from_fpl(cls, chip: dict) -> "Chip":
@@ -67,6 +68,7 @@ class Chip:
                 and all(_integer(event, 1) is not None for event in played)
                 else None
             ),
+            is_pending=chip.get("is_pending") is True,
         )
 
 

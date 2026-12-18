@@ -561,7 +561,8 @@ def test_public_analysis_and_history_with_connection(
         )
         assert response.status_code == 200
         html = response.get_data(as_text=True)
-        assert "Synthetic AI recommendation" in html
+        assert "No validated AI pick for the hypothetical replacements." in html
+        assert "Synthetic AI recommendation" not in html
         assert not any(secret in html for secret in (ACCESS, REFRESH, PROFILE, CODE))
         assert all("my-team" not in call.args[1] for call in mocked.call_args_list)
         assert (

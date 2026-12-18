@@ -34,7 +34,7 @@ BOOTSTRAP = {
             "element_type": {1: 2, 5: 3, 16: 2, 17: 2, 21: 2}.get(
                 player, (player - 1) % 4 + 1
             ),
-            "team": (player - 1) // 4 + 1,
+            "team": (player - 1) % 8 + 1,
             "now_cost": {17: 53, 21: 52}.get(player, 50 if player <= 16 else 65),
             "minutes": player * 30,
             "total_points": player * 2,
@@ -200,6 +200,9 @@ def test_explicit_and_configured_public_entries_are_request_local(
     assert "Fixture P17" in configured
     assert "Public Team ID (deadline picks)" in configured
     assert "market-price estimates" in configured
+    assert "Hypothetical individual replacements only" in configured
+    assert "Public picks cannot confirm free transfers or sale prices." in configured
+    assert "FT-1-" not in configured
     assert "Snapshot gameweek: GW 8" in configured
     assert "Target gameweek: GW 9" in configured
     assert "<caption>Bench</caption>" in configured

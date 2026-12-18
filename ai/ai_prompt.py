@@ -29,14 +29,8 @@ def ai_transfer_prompt():
         - Only choose an OUT → IN pair supplied in "options". These are public
           deadline-pick estimates; do not present them as a transfer plan or assume
           live affordability.
-        - Explain your reasoning briefly and clearly in plain language.
-
-        Output format (plain text only, no JSON):
-        OUT → IN (Team, £price) — short reasoning.
-        Example:
-        Baleba → Palmer (Chelsea, £6.7m) — higher xGI and better upcoming fixtures.
-        Example:
-        No clear improvement among the assessed options.
+        - Return only JSON with the supplied player IDs: {"out": 12, "in": 34}.
+        - Return {} when no option shows a clear improvement. Do not include prose.
     """
     return transfer_prompt
 

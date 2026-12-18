@@ -20,13 +20,26 @@ from flask import (
 
 load_dotenv()
 
-from ai import ai_advisor, ai_prompt, wildcard_validator
+from ai import ai_advisor, ai_prompt, free_transfer_advice, wildcard_validator
 from config import constants, settings
 from config.account_views import account_card, init_account, private_account_response
 from config.fpl_account import AccountAccessError, AccountError
-from models import lineup, ratings, replacements, sort, wildcard_optimizer
+from models import (
+    free_transfers,
+    lineup,
+    ratings,
+    replacements,
+    sort,
+    wildcard_optimizer,
+)
 from models.squad_snapshot import SquadSnapshot, format_sync_time
-from utils import file_handlers, format_date, lineup_report, print_output
+from utils import (
+    file_handlers,
+    format_date,
+    free_transfer_report,
+    lineup_report,
+    print_output,
+)
 
 app = Flask(__name__)
 configured_secret = os.getenv("SECRET_KEY", "").strip()
@@ -136,6 +149,19 @@ def run_analysis(
         except lineup.LineupUnavailable as error:
             unavailable_reason = str(error)
         lineup_report.write_lineup(output, baseline, unavailable_reason)
+        elements = bootstrap_data["elements"]
+        if baseline:
+            plan = free_transfers.plan_free_transfers(
+                snapshot, baseline, elements, next_event, fixtures
+            )
+            names = {
+                player["id"]: player.get("web_name") or f"Player {player['id']}"
+                for player in elements
+            }
+            explanation = free_transfer_advice.explain(plan, target_gw, names)
+            free_transfer_report.write_comparison(
+                output, plan, target_gw, names, explanation
+            )
 
         write(f"\n{'=' * 60}")
         write(f"TRANSFER MODE ({format_date.format_date_with_ordinal()})")
@@ -149,7 +175,7 @@ def run_analysis(
         starter_ids = set(baseline.starter_ids) if baseline else set()
         starters_by_rating = [p for p in sorted_current if p["id"] in starter_ids]
         checks = _replacement_checks(
-            snapshot, sorted_players, starters_by_rating[:num_replacements]
+            snapshot, sorted_players, starters_by_rating[:num_replacements], elements
         )
         if checks:
             write(f"\n{'=' * 60}")
@@ -216,14 +242,19 @@ def run_analysis(
             api_available, client = settings.ai_client()
             ai_model_label = get_ai_model_label(api_available)
         if use_live_account:
-            ai_response = "Live squad data stays local. AI was not used for this run."
+            ai_response = ""
         elif mode == "transfer":
             if explain_transfers:
-                ai_response = ai_advisor.ai_fpl_helper(
+                selection = ai_advisor.ai_fpl_helper(
                     process_transfers(checks),
                     ai_prompt.ai_transfer_prompt(),
                     client,
                     api_available,
+                )
+                ai_response = (
+                    _public_ai_selection(selection, checks)
+                    if api_available
+                    else "AI features disabled — No API key found in .env."
                 )
             else:
                 ai_response = "No baseline XI replacement options to explain."
@@ -336,7 +367,9 @@ def _write_snapshot_details(snapshot: SquadSnapshot, output: StringIO) -> None:
     else:
         print("Source: Public Team ID (deadline picks)", file=output)
         print(
-            "Affordability: deadline bank and current market-price estimates.",
+            "Hypothetical individual replacements only: deadline bank and current "
+            "market-price estimates. Free transfers and live affordability "
+            "are unknown.",
             file=output,
         )
     print(f"Snapshot retrieved: {format_sync_time(snapshot.fetched_at)}", file=output)
@@ -344,14 +377,28 @@ def _write_snapshot_details(snapshot: SquadSnapshot, output: StringIO) -> None:
     print(f"Snapshot gameweek: {gameweek}", file=output)
     bank = f"£{snapshot.bank / 10:.1f}m" if snapshot.bank is not None else "Unknown"
     print(f"Bank: {bank}", file=output)
-    print("Replacement options are individual affordability checks.", file=output)
+    if snapshot.source == "live":
+        print(
+            "Individual replacement checks do not imply a free transfer.",
+            file=output,
+        )
 
 
 def _replacement_checks(
-    snapshot: SquadSnapshot, sorted_players: dict, selected_players: list
+    snapshot: SquadSnapshot,
+    sorted_players: dict,
+    selected_players: list,
+    elements: list,
 ) -> list:
     """Calculate local single-player options once for the report."""
     sale_prices = {pick.player_id: pick.selling_price for pick in snapshot.picks}
+    owned = set(snapshot.player_ids)
+    clubs = {
+        player["id"]: player["team"]
+        for player in elements
+        if type(player.get("team")) is int and player["team"] > 0
+    }
+    buyable = {player["id"] for player in elements if free_transfers.can_buy(player)}
     checks = []
     for player in selected_players:
         proceeds = (
@@ -365,9 +412,22 @@ def _replacement_checks(
             checks.append(
                 (player, [], "Sale price unavailable; affordability not checked.")
             )
+        elif not (owned - {player["id"]}) <= clubs.keys():
+            checks.append((player, [], "Club data unavailable; legality not checked."))
         else:
+            position = player["pos"]
+            retained = owned - {player["id"]}
+            legal_candidates = {
+                position: [
+                    candidate
+                    for candidate in sorted_players[position]
+                    if candidate["id"] in buyable
+                    and candidate["id"] not in owned
+                    and free_transfers.legal_clubs(retained | {candidate["id"]}, clubs)
+                ]
+            }
             candidates = replacements.find_affordable_replacements(
-                player, snapshot.bank + proceeds, sorted_players, snapshot.player_ids
+                player, snapshot.bank + proceeds, legal_candidates, owned
             )
             checks.append(
                 (player, candidates, "No suitable replacements within budget.")
@@ -450,6 +510,27 @@ def process_transfers(checks: list) -> str:
         }
 
     return json.dumps(transfers_full, ensure_ascii=False, indent=2)
+
+
+def _public_ai_selection(selection: str, checks: list) -> str:
+    """Render only an assessed pair; never relay arbitrary provider text."""
+    try:
+        pair = json.loads(selection)
+    except (ValueError, TypeError):
+        pair = None
+    if (
+        isinstance(pair, dict)
+        and pair.keys() == {"out", "in"}
+        and all(type(value) is int for value in pair.values())
+    ):
+        for player, candidates, _ in checks:
+            for candidate in candidates:
+                if (player["id"], candidate["id"]) == (pair["out"], pair["in"]):
+                    return (
+                        f"Illustrative AI pick: {player['web_name']} → "
+                        f"{candidate['web_name']}. See the individual comparison above."
+                    )
+    return "No validated AI pick for the hypothetical replacements."
 
 
 def parse_report_content(content):
@@ -736,9 +817,11 @@ def view_report(filename: str) -> Response:
         header, _, content = content.partition("\n\n")
         details = header.splitlines()[1:]
     lineup_section, content = lineup_report.extract_lineup(content)
+    free_section, content = free_transfer_report.extract_comparison(content)
     sections = parse_report_content(content)
-    if lineup_section:
-        sections.insert(0, lineup_section)
+    sections = [
+        section for section in (lineup_section, free_section) if section
+    ] + sections
     display_name = format_report_name(filename)
     return private_account_response(
         app.make_response(

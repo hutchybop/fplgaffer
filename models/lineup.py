@@ -46,7 +46,7 @@ class LineupRecommendation:
     @property
     def projected_points(self) -> float:
         """Sum the XI's availability-adjusted points before bonuses or autosubs."""
-        return round(sum(player.points for player in self.starters), 4)
+        return xi_points(self.starters)
 
 
 def _number(value: object) -> Optional[float]:
@@ -162,6 +162,47 @@ def _bench_order(
     return max(permutations(sorted(substitutes, key=_player_order)), key=order_score)
 
 
+def project_players(
+    elements: Iterable[dict], target_event: dict, fixtures: Iterable[dict]
+) -> Dict[int, PlayerProjection]:
+    """Project public player records once for the target gameweek."""
+    fixture_counts = Counter(
+        fixture[side]
+        for fixture in fixtures
+        if fixture.get("event") == target_event["id"]
+        for side in ("team_h", "team_a")
+    )
+    projections = {}
+    for player in elements:
+        position = POS_MAP.get(player.get("element_type"))
+        if position is None:
+            continue
+        fixtures_for_player = None
+        if fixture_counts and type(player.get("team")) is int:
+            fixtures_for_player = fixture_counts[player["team"]]
+        projections[player["id"]] = _project(
+            player, position, bool(target_event.get("is_next")), fixtures_for_player
+        )
+    return projections
+
+
+def select_starting_xi(
+    squad: Iterable[PlayerProjection],
+) -> Tuple[PlayerProjection, ...]:
+    """Select the optimal XI for an already validated 15-player squad."""
+    groups = {pos: [] for pos in SQUAD_COUNTS}
+    for player in squad:
+        groups[player.position].append(player)
+    for players in groups.values():
+        players.sort(key=_player_order)
+    return (groups["GKP"][0], *_starting_outfield(groups))
+
+
+def xi_points(starters: Iterable[PlayerProjection]) -> float:
+    """Sum availability-adjusted XI points before captaincy or autosubs."""
+    return round(sum(player.points for player in starters), 4)
+
+
 def recommend_lineup(
     player_ids: Iterable[int],
     elements: Iterable[dict],
@@ -200,45 +241,21 @@ def recommend_lineup(
     if len(squad) != 15 or {player["id"] for player in squad} != owned:
         raise LineupUnavailable("The squad could not be matched to the player data.")
 
-    fixture_counts = Counter(
-        fixture[side]
-        for fixture in fixtures
-        if fixture.get("event") == gameweek
-        for side in ("team_h", "team_a")
-    )
-    groups = {pos: [] for pos in SQUAD_COUNTS}
-    for player in squad:
-        position = POS_MAP.get(player.get("element_type"))
-        if position is None:
-            raise LineupUnavailable("A squad player is missing a valid FPL position.")
-        fixtures_for_player = None
-        if fixture_counts and type(player.get("team")) is int:
-            fixtures_for_player = fixture_counts[player["team"]]
-        groups[position].append(
-            _project(
-                player, position, bool(target_event.get("is_next")), fixtures_for_player
-            )
-        )
-    if any(len(groups[pos]) != count for pos, count in SQUAD_COUNTS.items()):
+    projections = project_players(squad, target_event, fixtures)
+    if len(projections) != 15:
+        raise LineupUnavailable("A squad player is missing a valid FPL position.")
+    if Counter(p.position for p in projections.values()) != SQUAD_COUNTS:
         raise LineupUnavailable(
             "The squad must have 2 goalkeepers, 5 defenders, "
             "5 midfielders and 3 forwards."
         )
 
-    for players in groups.values():
-        players.sort(key=_player_order)
-    goalkeeper, reserve = groups["GKP"]
-    outfield = _starting_outfield(groups)
-    starters = (goalkeeper, *outfield)
+    starters = select_starting_xi(projections.values())
+    substitutes = [player for player in projections.values() if player not in starters]
+    reserve = next(player for player in substitutes if player.position == "GKP")
     captain, vice = sorted(starters, key=_player_order)[:2]
     bench = _bench_order(
-        outfield,
-        [
-            player
-            for pos in MIN_STARTERS
-            for player in groups[pos]
-            if player not in outfield
-        ],
+        starters[1:], [player for player in substitutes if player != reserve]
     )
     return LineupRecommendation(
         gameweek, starters, reserve, bench, captain.player_id, vice.player_id
