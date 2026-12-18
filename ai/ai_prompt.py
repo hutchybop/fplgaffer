@@ -10,10 +10,9 @@ def ai_transfer_prompt():
         You are an expert Fantasy Premier League (FPL) assistant.
         You will receive a JSON object.
         Never include <think> or hidden reasoning steps.
-        ONLY ever return the suggested transfer and the reason.
+        Only discuss an illustrative single-player replacement from the supplied data.
 
         The JSON contains:
-        - "bank": current money in bank (millions)
         - "transfer_pool_size": number of players being assessed for replacement
         - "options": object where each key is a player currently in the team
           (a potential transfer OUT).
@@ -25,10 +24,11 @@ def ai_transfer_prompt():
 
         Your task:
         - Review **all** possible transfers (OUT → IN) across the dataset.
-        - Choose **only one** transfer that would provide the greatest overall
-          improvement for the team.
-        - Only recommend a transfer if it clearly improves the team.
+        - Highlight **only one** pair with a clear potential improvement.
         - Base your decision solely on the provided player data.
+        - Only choose an OUT → IN pair supplied in "options". These are public
+          deadline-pick estimates; do not present them as a transfer plan or assume
+          live affordability.
         - Explain your reasoning briefly and clearly in plain language.
 
         Output format (plain text only, no JSON):
@@ -36,7 +36,7 @@ def ai_transfer_prompt():
         Example:
         Baleba → Palmer (Chelsea, £6.7m) — higher xGI and better upcoming fixtures.
         Example:
-        No transfer required — current team players outperform all candidates.
+        No clear improvement among the assessed options.
     """
     return transfer_prompt
 

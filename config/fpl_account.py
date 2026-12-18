@@ -14,6 +14,8 @@ from pymongo import ReturnDocument
 from pymongo.collection import Collection
 from pymongo.errors import PyMongoError
 
+from models.squad_snapshot import InvalidSquad, SquadSnapshot
+
 PL_ORIGIN = "account.premierleague.com"
 FPL_ORIGIN = "fantasy.premierleague.com"
 DISCOVERY_URL = f"https://{PL_ORIGIN}/as/.well-known/openid-configuration"
@@ -28,6 +30,10 @@ ACCOUNT_ID = "single-account"
 
 class AccountError(Exception):
     """A fixed, user-facing message with no upstream or account details."""
+
+
+class AccountAccessError(AccountError):
+    """The saved connection needs to be established again."""
 
 
 def _https_url(value: str, host: str) -> SplitResult:
@@ -88,12 +94,23 @@ def _callback(value: str) -> Tuple[str, bytes]:
         raise AccountError("Paste the full Premier League sign-in address.") from None
 
 
-def _request_json(method: str, url: str, failure: str, **kwargs: Any) -> dict:
+def _request_json(
+    method: str,
+    url: str,
+    failure: str,
+    *,
+    reconnect_on_denial: bool = False,
+    **kwargs: Any,
+) -> dict:
     """Read an upstream JSON object, replacing all upstream errors with safe text."""
     try:
         response = requests.request(
             method, url, allow_redirects=False, timeout=15, **kwargs
         )
+        if reconnect_on_denial and response.status_code in (401, 403):
+            raise AccountAccessError(
+                "FPL rejected the saved connection. Reconnect to use Live account."
+            )
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError
@@ -133,6 +150,7 @@ class FPLAccount:
                     {
                         "connection.entry_id": 1,
                         "connection.expires_at": 1,
+                        "connection.last_synced": 1,
                         "pending.browser": 1,
                         "pending.client_id": 1,
                         "pending.redirect_uri": 1,
@@ -160,6 +178,7 @@ class FPLAccount:
         return {
             "entry_id": connection.get("entry_id"),
             "expired": expires_at is not None and expires_at <= now,
+            "last_synced": connection.get("last_synced"),
             "authorize_url": pending.get("authorize_url") if same_attempt else None,
         }
 
@@ -278,14 +297,15 @@ class FPLAccount:
             if type(lifetime) is int and 0 <= lifetime < 2**53
             else None
         )
-        entry_id = self._verify_entry(access)
+        snapshot = self._verify_entry(access)
 
         connection = {
-            "entry_id": entry_id,
+            "entry_id": snapshot.entry_id,
             "access_token": access,
             "refresh_token": refresh,
             "expires_at": expires_at,
             "client_id": flow["client_id"],
+            "last_synced": snapshot.fetched_at,
         }
         with self._store() as collection:
             # A newer attempt, cancellation or disconnect supersedes this read.
@@ -301,7 +321,7 @@ class FPLAccount:
             if not result.matched_count:
                 raise AccountError(INACTIVE_FLOW)
 
-    def _verify_entry(self, access: str) -> int:
+    def _verify_entry(self, access: str) -> SquadSnapshot:
         """Verify account ownership and a usable live squad using read-only calls."""
         headers = {"x-api-authorization": f"Bearer {access}"}
         failure = "Could not verify the FPL account. Start again."
@@ -312,20 +332,66 @@ class FPLAccount:
             raise AccountError("No FPL team was found for this account.")
 
         failure = "Could not verify the live FPL squad. Start again."
+        return self._request_squad(entry, access, failure)
+
+    def _request_squad(
+        self,
+        entry: int,
+        access: str,
+        failure: str,
+        *,
+        reconnect_on_denial: bool = False,
+    ) -> SquadSnapshot:
+        """Read and normalize the editable squad for a verified entry."""
         team = _request_json(
-            "GET", f"{FPL_API}/my-team/{entry}/", failure, headers=headers
+            "GET",
+            f"{FPL_API}/my-team/{entry}/",
+            failure,
+            reconnect_on_denial=reconnect_on_denial,
+            headers={"x-api-authorization": f"Bearer {access}"},
         )
-        picks = team.get("picks")
-        if not isinstance(picks, list) or len(picks) != 15:
-            raise AccountError(failure)
-        elements = [pick.get("element") for pick in picks if isinstance(pick, dict)]
-        if (
-            len(elements) != 15
-            or any(type(element) is not int or element <= 0 for element in elements)
-            or len(set(elements)) != 15
-        ):
-            raise AccountError(failure)
-        return entry
+        try:
+            return SquadSnapshot.from_fpl(team, "live", entry, time.time())
+        except InvalidSquad:
+            raise AccountError(failure) from None
+
+    def live_snapshot(self) -> SquadSnapshot:
+        """Fetch fresh picks without re-reading /me/ or changing FPL state."""
+        with self._store() as collection:
+            saved = collection.find_one({"_id": ACCOUNT_ID}, {"connection": 1})
+        connection = (saved or {}).get("connection")
+        if not connection:
+            raise AccountAccessError("Connect your FPL account to use Live account.")
+
+        expires_at = connection.get("expires_at")
+        if expires_at is not None and expires_at <= time.time():
+            raise AccountAccessError("Saved FPL access expired. Reconnect to use it.")
+        if connection["client_id"] != self.client_id:
+            raise AccountAccessError(
+                "FPL sign-in settings changed. Reconnect to use it."
+            )
+
+        entry = connection["entry_id"]
+        access = connection["access_token"]
+        snapshot = self._request_squad(
+            entry,
+            access,
+            "Could not read the live FPL squad. Try again or use public picks.",
+            reconnect_on_denial=True,
+        )
+        with self._store() as collection:
+            result = collection.update_one(
+                {
+                    "_id": ACCOUNT_ID,
+                    "connection.entry_id": entry,
+                    "connection.access_token": access,
+                    "connection.client_id": self.client_id,
+                },
+                {"$max": {"connection.last_synced": snapshot.fetched_at}},
+            )
+        if not result.matched_count:
+            raise AccountAccessError("The FPL connection changed. Try again.")
+        return snapshot
 
     def cancel(self, browser: str) -> None:
         """Discard the browser's pending connection without changing the account."""

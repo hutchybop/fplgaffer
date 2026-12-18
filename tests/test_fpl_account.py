@@ -90,7 +90,7 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> tuple:
 
     mocked = Mock(side_effect=request)
     monkeypatch.setattr(requests, "request", mocked)
-    monkeypatch.setattr(requests, "get", lambda url: mocked("GET", url))
+    monkeypatch.setattr(requests, "get", lambda url, **kw: mocked("GET", url, **kw))
     return responses, mocked
 
 
@@ -209,7 +209,9 @@ def test_connect_and_persist(
         "access_token",
         "refresh_token",
         "expires_at",
+        "last_synced",
     }
+    assert connection["last_synced"] > 0
     assert connection["access_token"] == ACCESS
     assert connection["refresh_token"] == REFRESH
     assert all(
@@ -546,7 +548,7 @@ def test_public_analysis_and_history_with_connection(
             assert "Run Analysis" in home
         response = client.post(
             "/analyze",
-            data={"mode": "transfer", "num_replacements": 0},
+            data={"mode": "transfer", "source": "public", "num_replacements": 0},
             base_url=BASE_URL,
             follow_redirects=True,
         )

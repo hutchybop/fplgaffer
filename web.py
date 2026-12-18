@@ -1,8 +1,11 @@
-import os
-import sys
 import json
+import os
 import re
 import time
+from functools import partial
+from io import StringIO
+from typing import Optional
+
 from dotenv import load_dotenv
 from flask import (
     Flask,
@@ -15,9 +18,15 @@ from flask import (
     url_for,
 )
 
-from config.account_views import account_card, init_account, private_account_response
-
 load_dotenv()
+
+from ai import ai_advisor, ai_prompt, wildcard_validator
+from config import constants, settings
+from config.account_views import account_card, init_account, private_account_response
+from config.fpl_account import AccountAccessError, AccountError
+from models import ratings, replacements, sort, wildcard_optimizer
+from models.squad_snapshot import SquadSnapshot, format_sync_time
+from utils import file_handlers, format_date, print_output
 
 app = Flask(__name__)
 configured_secret = os.getenv("SECRET_KEY", "").strip()
@@ -28,11 +37,6 @@ _nav_deadline_cache = {
     "timestamp": 0,
     "data": {"nav_next_gw": None, "nav_deadline": None},
 }
-
-from config import constants, settings
-from ai import ai_prompt, ai_advisor, wildcard_validator
-from utils import file_handlers, format_date
-from models import ratings, sort, replacements, wildcard_optimizer
 
 
 @app.route("/health")
@@ -79,85 +83,85 @@ def format_report_name(filename):
     return filename.replace("_", " ").replace(".txt", "")
 
 
-def run_analysis(mode, team_id=None, num_replacements=4, team_cost=100):
-    """Run the FPL analysis and return results"""
-    if team_id:
-        os.environ["FPL_TEAM_ID"] = team_id
-
-    import io
-    from contextlib import redirect_stdout
-
-    captured = io.StringIO()
-    with redirect_stdout(captured):
-        API_KEY, client = settings.ai_client()
-
+def run_analysis(
+    mode: str,
+    team_id: Optional[str] = None,
+    num_replacements: int = 4,
+    team_cost: float = 100,
+    *,
+    source: str = "public",
+) -> str:
+    """Run analysis, persisting the finished report and returning its filename."""
     bootstrap_data = settings.fetch_bootstrap_data()
-    players = settings.format_all_players(bootstrap_data)
     gw_current = settings.get_current_gameweek(bootstrap_data)
     next_event = settings.get_next_gameweek_event(bootstrap_data)
-    transfer_target_gw = next_event.get("id", gw_current + 1)
-    bank, picks_pids = settings.my_picks(gw_current)
+    target_gw = next_event.get("id", gw_current + 1)
 
+    snapshot = None
     if mode == "transfer":
-        weights, base_name = (
-            constants.TRANSFER_WEIGHTS,
-            f"GW_{transfer_target_gw}_report",
-        )
-        report_gw = transfer_target_gw
+        snapshot = _load_snapshot(source, team_id, gw_current)
+        weights = constants.TRANSFER_WEIGHTS
+        base_name = f"GW_{target_gw}_report"
     else:
         weights, base_name = constants.WC_WEIGHTS, "Wildcard_report"
-        report_gw = gw_current
 
-    filename = file_handlers.get_unique_filename(base_name)
-    f = open(filename, "w")
-    original_stdout = sys.stdout
-    sys.stdout = file_handlers.Tee(sys.stdout, f)
+    output = StringIO()
+    write = partial(print, file=output)
+    write("Report details:")
+    write(f"Target gameweek: GW {target_gw}")
+    if snapshot is None:
+        write("Source: Manual Wildcard budget (no squad snapshot)")
+    else:
+        _write_snapshot_details(snapshot, output)
+    write()
 
+    players = settings.format_all_players(bootstrap_data)
     players = ratings.compute_ml_ratings(players, weights, mode)
     sorted_players = sort.sort_players(players)
-    sorted_current = sort.sort_current_team(sorted_players, picks_pids)
 
-    # Print analysis output to report file
-    from utils import print_output
+    if snapshot is not None:
+        sorted_current = sort.sort_current_team(sorted_players, snapshot.player_ids)
+        write(f"\n{'=' * 60}")
+        write(f"TRANSFER MODE ({format_date.format_date_with_ordinal()})")
+        write(f"{'=' * 60}")
+        write(f"\n{'=' * 60}")
+        write("FPL TEAM ASSESSMENT")
+        write(f"{'=' * 60}")
+        write("Players sorted by performance score (lowest to highest)")
+        print_output.print_players(sorted_current, file=output)
 
-    if mode == "transfer":
-        print(f"\n{'=' * 60}")
-        print(f"TRANSFER MODE ({format_date.format_date_with_ordinal()})")
-        print(f"{'=' * 60}")
-        print(f"\n{'=' * 60}")
-        print("FPL TEAM ASSESSMENT")
-        print(f"{'=' * 60}")
-        print("Players sorted by performance score (lowest to highest)")
-        print(f"BANK: £{bank}m\n")
-        print_output.print_players(sorted_current)
-
+        checks = _replacement_checks(
+            snapshot, sorted_players, sorted_current[:num_replacements]
+        )
         if num_replacements > 0:
-            print(f"\n{'=' * 60}")
-            print(f"REPLACEMENT SUGGESTIONS FOR {num_replacements} PLAYERS")
-            print(f"{'=' * 60}")
-            for player in sorted_current[:num_replacements]:
-                candidates = replacements.find_replacements(
-                    player, bank, sorted_players, sorted_current
-                )
+            write(f"\n{'=' * 60}")
+            write(f"REPLACEMENT SUGGESTIONS FOR {num_replacements} PLAYERS")
+            write(f"{'=' * 60}")
+            for player, candidates, note in checks:
                 player_name = player.get("web_name", "")
                 player_pos = player.get("pos", "")
                 player_cost = player.get("now_cost(m)", "")
                 player_rating = player.get("rating", "")
                 player_team = player.get("team_name", "")
-                print(f"\n{'=' * 60}")
-                print(
+                write(f"\n{'=' * 60}")
+                write(
                     f"REPLACEMENT OPTIONS FOR: {player_name} - {player_team} "
                     f"({player_pos}, £{player_cost}m, Rating: {player_rating})"
                 )
-                print(f"{'=' * 60}")
+                write(f"{'=' * 60}")
                 if candidates:
-                    print_output.print_players(candidates)
-                    print_output.print_replacement_impact(player, candidates)
+                    print_output.print_players(candidates, file=output)
+                    if snapshot.source == "public":
+                        print_output.print_replacement_impact(
+                            player, candidates, file=output
+                        )
+                else:
+                    write(f"Affordability: {note}")
     else:
-        print(f"\n{'=' * 60}")
-        print(f"WILDCARD MODE ({format_date.format_date_with_ordinal()})")
-        print(f"{'=' * 60}")
-        print(f"Total Team Value: £{team_cost}m\n")
+        write(f"\n{'=' * 60}")
+        write(f"WILDCARD MODE ({format_date.format_date_with_ordinal()})")
+        write(f"{'=' * 60}")
+        write(f"Total Team Value: £{team_cost}m\n")
 
         wildcard_trimmed = {
             "GKP": sorted_players["GKP"][: constants.WILDCARD_POOL_GKP],
@@ -174,36 +178,35 @@ def run_analysis(mode, team_id=None, num_replacements=4, team_cost=100):
         ]
 
         for title, position in positions:
-            print(f"\n{'=' * 60}")
-            print(title)
-            print(f"{'=' * 60}")
-            print_output.print_players(wildcard_trimmed[position])
+            write(f"\n{'=' * 60}")
+            write(title)
+            write(f"{'=' * 60}")
+            print_output.print_players(wildcard_trimmed[position], file=output)
 
-    print(f"\n{'=' * 60}")
-    print("AI Response")
-    print(f"{'=' * 60}")
+    write(f"\n{'=' * 60}")
+    write("AI Response")
+    write(f"{'=' * 60}")
 
-    AI_PROMPT = ""
     ai_response = ""
-    ai_error = None
-    ai_model_label = get_ai_model_label(API_KEY)
+    ai_model_label = "not used"
+    use_live_account = snapshot is not None and snapshot.source == "live"
 
     try:
-        if mode == "transfer":
-            AI_PROMPT = process_transfers(
-                bank,
-                sorted_players,
-                sorted_current,
-                num_replacements,
-            )
-            transfer_prompt = ai_prompt.ai_transfer_prompt()
+        if not use_live_account:
+            api_available, client = settings.ai_client()
+            ai_model_label = get_ai_model_label(api_available)
+        if use_live_account:
+            ai_response = "Live squad data stays local. AI was not used for this run."
+        elif mode == "transfer":
             ai_response = ai_advisor.ai_fpl_helper(
-                AI_PROMPT, transfer_prompt, client, API_KEY
+                process_transfers(checks),
+                ai_prompt.ai_transfer_prompt(),
+                client,
+                api_available,
             )
         else:
-            AI_PROMPT, wildcard_pool = process_wildcard(sorted_players)
             optimization = wildcard_optimizer.optimize_wildcard_squad(
-                wildcard_pool,
+                wildcard_trimmed,
                 team_cost,
                 constants.WILDCARD_MIN_SPEND_GAP,
             )
@@ -226,7 +229,7 @@ def run_analysis(mode, team_id=None, num_replacements=4, team_cost=100):
                 )
                 ai_response = f"{base_output}\n\nDiagnostics:\n{diagnostics}"
 
-                if API_KEY and client:
+                if api_available and client:
                     explain_prompt = ai_prompt.ai_wildcard_explain_prompt(team_cost)
                     explain_payload = {
                         "budget_limit": team_cost,
@@ -260,7 +263,7 @@ def run_analysis(mode, team_id=None, num_replacements=4, team_cost=100):
                         explain_input,
                         explain_prompt,
                         client,
-                        API_KEY,
+                        api_available,
                     )
                     if explanation and not explanation.startswith("AI Error:"):
                         ai_response = f"{ai_response}\n\nAI Notes:\n{explanation}"
@@ -269,24 +272,84 @@ def run_analysis(mode, team_id=None, num_replacements=4, team_cost=100):
                             f"{ai_response}\n\nAI Notes:\n"
                             "AI explanation unavailable for this run."
                         )
-    except Exception as e:
-        ai_error = str(e)
-        ai_response = f"AI Error: {ai_error}"
-    finally:
-        if ai_response and not ai_response.startswith("AI Model:"):
-            ai_response = f"AI Model: {ai_model_label}\n{ai_response}"
-        if ai_response:
-            print(ai_response)
-        sys.stdout = original_stdout
-        f.close()
+    except Exception:
+        ai_response = "AI Error: Analysis explanation unavailable."
 
-    return {
-        "filename": os.path.basename(filename),
-        "mode": mode,
-        "gw": report_gw,
-        "bank": bank,
-        "ai_response": ai_response,
-    }
+    if ai_response.startswith("AI Error:") and mode == "transfer":
+        ai_response = "AI Error: Analysis explanation unavailable."
+    if ai_response:
+        write(f"AI Model: {ai_model_label}")
+        write(ai_response)
+
+    while True:
+        filename = file_handlers.get_unique_filename(base_name)
+        try:
+            with open(filename, "x", encoding="utf-8") as report:
+                report.write(output.getvalue())
+        except FileExistsError:
+            continue
+        return os.path.basename(filename)
+
+
+def _load_snapshot(source: str, team_id: Optional[str], gameweek: int) -> SquadSnapshot:
+    """Resolve the requested source without falling back to another one."""
+    if source == "live":
+        account = app.extensions.get("fpl_account")
+        if account is None:
+            raise AccountAccessError("Live account is unavailable. Use public picks.")
+        return account.live_snapshot()
+
+    entry_id = (team_id or constants.TEAM_ID or "").strip()
+    if not re.fullmatch(r"[0-9]{1,16}", entry_id) or not 0 < int(entry_id) < 2**53:
+        raise settings.PublicSquadError("Enter a valid Public Team ID.")
+    return settings.fetch_public_snapshot(int(entry_id), gameweek)
+
+
+def _write_snapshot_details(snapshot: SquadSnapshot, output: StringIO) -> None:
+    """Include report provenance and the bank used for affordability."""
+    if snapshot.source == "live":
+        print("Source: Live account (editable squad)", file=output)
+        print("Affordability: live bank and sale prices.", file=output)
+    else:
+        print("Source: Public Team ID (deadline picks)", file=output)
+        print(
+            "Affordability: deadline bank and current market-price estimates.",
+            file=output,
+        )
+    print(f"Snapshot retrieved: {format_sync_time(snapshot.fetched_at)}", file=output)
+    gameweek = f"GW {snapshot.gameweek}" if snapshot.gameweek is not None else "Unknown"
+    print(f"Snapshot gameweek: {gameweek}", file=output)
+    bank = f"£{snapshot.bank / 10:.1f}m" if snapshot.bank is not None else "Unknown"
+    print(f"Bank: {bank}", file=output)
+    print("Replacement options are individual affordability checks.", file=output)
+
+
+def _replacement_checks(
+    snapshot: SquadSnapshot, sorted_players: dict, selected_players: list
+) -> list:
+    """Calculate local single-player options once for the report."""
+    sale_prices = {pick.player_id: pick.selling_price for pick in snapshot.picks}
+    checks = []
+    for player in selected_players:
+        proceeds = (
+            sale_prices[player["id"]]
+            if snapshot.source == "live"
+            else round(player["now_cost(m)"] * 10)
+        )
+        if snapshot.bank is None:
+            checks.append((player, [], "Bank unavailable; affordability not checked."))
+        elif proceeds is None:
+            checks.append(
+                (player, [], "Sale price unavailable; affordability not checked.")
+            )
+        else:
+            candidates = replacements.find_affordable_replacements(
+                player, snapshot.bank + proceeds, sorted_players, snapshot.player_ids
+            )
+            checks.append(
+                (player, candidates, "No suitable replacements within budget.")
+            )
+    return checks
 
 
 @app.context_processor
@@ -348,20 +411,14 @@ def get_ai_model_label(api_key_available):
     return model if model else "unconfigured"
 
 
-def process_transfers(bank, sorted_players, sorted_current, num_replacements):
-    """Process transfer mode and return AI prompt"""
-    max_players = max(0, min(int(num_replacements), len(sorted_current)))
-    selected_players = sorted_current[:max_players]
+def process_transfers(checks: list) -> str:
+    """Build the public AI prompt from assessed options and public player stats."""
     transfers_full = {
-        "bank": bank,
-        "transfer_pool_size": max_players,
+        "transfer_pool_size": len(checks),
         "options": {},
     }
 
-    for player in selected_players:
-        candidates = replacements.find_replacements(
-            player, bank, sorted_players, sorted_current
-        )
+    for player, candidates, _ in checks:
         transfers_full["options"][player.get("web_name", "")] = {
             "current": _compact_transfer_player(player),
             "candidates": [
@@ -370,17 +427,6 @@ def process_transfers(bank, sorted_players, sorted_current, num_replacements):
         }
 
     return json.dumps(transfers_full, ensure_ascii=False, indent=2)
-
-
-def process_wildcard(sorted_players):
-    """Build wildcard candidate pool and serialized payload."""
-    wildcard_trimmed = {
-        "GKP": sorted_players["GKP"][: constants.WILDCARD_POOL_GKP],
-        "DEF": sorted_players["DEF"][: constants.WILDCARD_POOL_DEF],
-        "MID": sorted_players["MID"][: constants.WILDCARD_POOL_MID],
-        "FWD": sorted_players["FWD"][: constants.WILDCARD_POOL_FWD],
-    }
-    return json.dumps(wildcard_trimmed, ensure_ascii=False, indent=2), wildcard_trimmed
 
 
 def parse_report_content(content):
@@ -496,7 +542,7 @@ def parse_report_content(content):
                     headers = []
                 in_current_team = False
             elif "REPLACEMENT OPTIONS FOR" in line_stripped:
-                if current_replacement and current_replacement.get("tables"):
+                if current_replacement:
                     sections.append(current_replacement)
 
                 player_name = line_stripped.replace(
@@ -512,7 +558,11 @@ def parse_report_content(content):
                 headers = []
                 in_ai_section = False
             elif "AI Response" in line_stripped:
-                if current_replacement and current_replacement.get("tables"):
+                if in_current_team and table_data and headers:
+                    current_team["tables"].append(
+                        {"headers": headers, "rows": table_data}
+                    )
+                if current_replacement:
                     sections.append(current_replacement)
                     current_replacement = None
                 in_ai_section = True
@@ -522,13 +572,16 @@ def parse_report_content(content):
                 if parts and len(parts) > 1:
                     if "Name" in parts:
                         headers = parts
-                    else:
-                        if current_replacement is not None:
+                    elif current_replacement is not None:
+                        if not current_replacement["tables"]:
                             current_replacement["tables"].append(
-                                {"headers": headers, "rows": [parts]}
+                                {"headers": headers, "rows": []}
                             )
-                        elif in_current_team:
-                            table_data.append(parts)
+                        current_replacement["tables"][0]["rows"].append(parts)
+                    elif in_current_team:
+                        table_data.append(parts)
+            elif current_replacement and line_stripped.startswith("Affordability: "):
+                current_replacement["note"] = line_stripped.split(": ", 1)[1]
             elif (
                 line_stripped
                 and len(line_stripped) > 2
@@ -543,7 +596,7 @@ def parse_report_content(content):
         if current_team.get("tables"):
             sections.insert(0, current_team)
 
-        if current_replacement and current_replacement.get("tables"):
+        if current_replacement:
             sections.append(current_replacement)
 
     # Add AI response for transfer mode
@@ -571,11 +624,23 @@ def parse_report_content(content):
 
 @app.route("/")
 def index() -> Response:
-    reports = get_reports()
-    team_id = constants.TEAM_ID or ""
+    return _render_home()
+
+
+def _render_home(
+    *, live_error: Optional[str] = None, team_id: str = "", num_replacements: int = 4
+) -> Response:
+    """Render the usual form or an explicit public retry after a live failure."""
     account = account_card()
     response = app.make_response(
-        render_template("index.html", reports=reports, team_id=team_id, account=account)
+        render_template(
+            "index.html",
+            reports=get_reports(),
+            account=account,
+            live_error=live_error,
+            team_id=team_id,
+            num_replacements=num_replacements,
+        )
     )
     return private_account_response(response) if account["enabled"] else response
 
@@ -586,52 +651,78 @@ def favicon():
 
 
 @app.route("/analyze", methods=["POST"])
-def analyze():
+def analyze() -> Response:
     mode = request.form.get("mode", "transfer")
-    team_id = request.form.get("team_id", "")
-    num_replacements = int(request.form.get("num_replacements", 4))
-    team_cost = float(request.form.get("team_cost", 100))
+    source = request.form.get("source", "public")
+    team_id = request.form.get("team_id", "").strip()
+    num_replacements = request.form.get("num_replacements", 4, type=int)
+    team_cost = request.form.get("team_cost", 100.0, type=float)
+    if (
+        mode not in {"transfer", "wildcard"}
+        or (mode == "transfer" and source not in {"public", "live"})
+        or (mode == "transfer" and not 0 <= num_replacements <= 15)
+        or (mode == "wildcard" and not 0 <= team_cost <= 100)
+    ):
+        flash("Check the analysis options and try again.", "warning")
+        return redirect(url_for("index"), code=303)
 
     try:
-        result = run_analysis(
-            mode, team_id if team_id else None, num_replacements, team_cost
+        filename = run_analysis(
+            mode, team_id, num_replacements, team_cost, source=source
         )
-        session["current_result"] = result
-        # Redirect directly to view the new report
-        return redirect(url_for("view_report", filename=result["filename"]))
-    except Exception as e:
-        flash(f"Error running analysis: {str(e)}", "danger")
-        return redirect(url_for("index"))
+    except AccountError as error:
+        return _render_home(
+            live_error=str(error),
+            team_id=team_id if re.fullmatch(r"[0-9]{1,16}", team_id) else "",
+            num_replacements=num_replacements,
+        )
+    except settings.PublicSquadError as error:
+        flash(str(error), "warning")
+    except Exception:
+        flash("Could not run analysis. Try again.", "danger")
+    else:
+        session.pop("current_result", None)
+        session["current_report"] = filename
+        return redirect(url_for("view_report", filename=filename), code=303)
+    return redirect(url_for("index"), code=303)
 
 
 @app.route("/results")
-def results():
-    result = session.get("current_result")
-    if not result:
+def results() -> Response:
+    legacy = session.pop("current_result", {})
+    filename = session.get("current_report") or legacy.get("filename")
+    if not filename:
         flash("No analysis results found. Please run an analysis first.", "warning")
         return redirect(url_for("index"))
-    result["display_name"] = format_report_name(result["filename"])
-    return render_template("results.html", result=result)
+    return redirect(url_for("view_report", filename=filename))
 
 
 @app.route("/report/<filename>")
-def view_report(filename):
+def view_report(filename: str) -> Response:
     folder = "reports"
     filepath = os.path.join(folder, filename)
     if not os.path.exists(filepath):
         flash("Report not found", "danger")
         return redirect(url_for("index"))
 
-    with open(filepath, "r") as f:
+    with open(filepath, "r", encoding="utf-8") as f:
         content = f.read()
 
+    details = []
+    if content.startswith("Report details:\n"):
+        header, _, content = content.partition("\n\n")
+        details = header.splitlines()[1:]
     sections = parse_report_content(content)
     display_name = format_report_name(filename)
-    return render_template(
-        "view_report.html",
-        filename=filename,
-        display_name=display_name,
-        sections=sections,
+    return private_account_response(
+        app.make_response(
+            render_template(
+                "view_report.html",
+                display_name=display_name,
+                details=details,
+                sections=sections,
+            )
+        )
     )
 
 

@@ -8,6 +8,16 @@
     </div>
 </div>
 
+{% if details %}
+<div class="alert alert-info">
+    <ul class="list-unstyled mb-0">
+        {% for detail in details %}
+        <li>{{ detail }}</li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}
+
 {% for section in sections %}
 <div class="card mb-4">
     <div class="card-header bg-{{ 'primary' if section.title == 'My Team' else 'info' if 'Replace' in section.title else 'success' }} text-white">
@@ -50,6 +60,10 @@
             {% endfor %}
         {% endif %}
         
+        {% if section.note %}
+        <p>{{ section.note }}</p>
+        {% endif %}
+
         {% if section.recommendations %}
         <div class="alert alert-warning mt-2">
             <strong>Top Recommendations:</strong>

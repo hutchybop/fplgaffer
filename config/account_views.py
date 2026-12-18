@@ -24,6 +24,7 @@ from config.fpl_account import (
     FPLAccount,
     valid_redirect_uri,
 )
+from models.squad_snapshot import format_sync_time
 
 account_routes = Blueprint("fpl_account", __name__, url_prefix="/account")
 
@@ -83,6 +84,8 @@ def account_card() -> dict:
         status = account.status(session["fpl_browser"])
     except AccountError as error:
         return {"enabled": True, "error": str(error)}
+    if status["last_synced"] is not None:
+        status["last_synced"] = format_sync_time(status["last_synced"])
     return {"enabled": True, "csrf": session["fpl_csrf"], **status}
 
 

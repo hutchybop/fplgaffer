@@ -14,8 +14,10 @@
                 {% if account.expired %}
                     <p>Saved access has expired. Reconnect to verify the live squad again.</p>
                 {% endif %}
+                {% if account.last_synced %}
+                    <p>Last synced: {{ account.last_synced }}</p>
+                {% endif %}
             {% endif %}
-            <p>Analysis uses public FPL picks even when an account is connected.</p>
             {% if account.authorize_url %}
                 <ol>
                     <li><a href="{{ account.authorize_url }}" target="_blank" rel="noopener noreferrer">Open PL sign-in in a new tab</a>.</li>

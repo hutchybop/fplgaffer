@@ -1,7 +1,9 @@
+from typing import Optional, TextIO
+
 from tabulate import tabulate
 
 
-def print_players(players):
+def print_players(players: list, *, file: Optional[TextIO] = None) -> None:
     """
     Print players in a formatted table.
     Args:
@@ -53,10 +55,12 @@ def print_players(players):
         "Chance of PLaying",
         "News",
     ]
-    print(tabulate(table_data, headers=headers, tablefmt="grid"))
+    print(tabulate(table_data, headers=headers, tablefmt="grid"), file=file)
 
 
-def print_replacement_impact(player, candidates):
+def print_replacement_impact(
+    player: dict, candidates: list, *, file: Optional[TextIO] = None
+) -> None:
     """
     Print financial impact of replacements.
     Args:
@@ -76,7 +80,8 @@ def print_replacement_impact(player, candidates):
             cost_str = "Same price"
         print(
             f"{i}. {candidate['web_name']} - {cost_str} "
-            f"(Rating: {candidate['rating']:.1f})"
+            f"(Rating: {candidate['rating']:.1f})",
+            file=file,
         )
 
 

@@ -1,10 +1,12 @@
-import sys
-import requests
 import statistics
+import sys
+import time
+
+import requests
 from openai import OpenAI
 
-#  Local imports
 from config import constants
+from models.squad_snapshot import InvalidSquad, SquadSnapshot
 
 
 def validate_team_id():
@@ -225,20 +227,23 @@ def get_next_gameweek_event(bootstrap_data):
     return {"id": current_gw}
 
 
-def my_picks(gw):
-    """
-    Get user's current team picks for a given gameweek.
-    Args:
-        gw: num of current game week (get_current_gameweek)
-    Ruturns:
-        bank: num of current team bank in millions
-        pick_pids: List of current team players ids
-    """
+class PublicSquadError(Exception):
+    """A safe error for public squad lookup."""
+
+
+def fetch_public_snapshot(entry_id: int, gameweek: int) -> SquadSnapshot:
+    """Read the entry's public deadline picks for the given gameweek."""
     base_url = "https://fantasy.premierleague.com/api/entry"
-    squad_url = f"{base_url}/{constants.TEAM_ID}/event/{gw}/picks/"
-    response = requests.get(squad_url)
-    response.raise_for_status()
-    picks = response.json()
-    bank = picks.get("entry_history", {}).get("bank", 0) / 10.0  # Convert to millions
-    picks_pids = [el.get("element") for el in picks.get("picks", [])]
-    return bank, picks_pids
+    squad_url = f"{base_url}/{entry_id}/event/{gameweek}/picks/"
+    try:
+        response = requests.get(squad_url, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise InvalidSquad
+        return SquadSnapshot.from_fpl(data, "public", entry_id, time.time(), gameweek)
+    except (requests.RequestException, ValueError):
+        raise PublicSquadError(
+            "Could not read public deadline picks. Check the Team ID and "
+            "that the gameweek deadline has passed."
+        ) from None

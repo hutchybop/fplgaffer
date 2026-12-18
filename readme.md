@@ -182,8 +182,14 @@ To check the deployment:
    Run a public analysis with the configured `FPL_TEAM_ID` and open an existing
    report from history. Both should still work.
 
-Analysis continues to use public picks. If the saved access token expires,
-select **Reconnect** to verify the live squad again.
+Weekly analysis defaults to **Live account** when connected. It reads the
+editable squad again for each report and checks individual options using live
+bank and sale prices. Live reports stay in the app's private report history
+and don't use the AI provider. Choose **Public Team ID** for deadline picks
+and market-price estimates, with an explicit ID or the configured `FPL_TEAM_ID`.
+If live access fails, the app offers **Run with public snapshot**. If the
+saved access token expires, select **Reconnect**. Manual Wildcard requires
+only a budget.
 
 ---
 
