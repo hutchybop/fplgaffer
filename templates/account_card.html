@@ -1,0 +1,49 @@
+<div class="card mb-4">
+    <div class="card-header bg-secondary text-white">
+        <h4 class="mb-0">FPL Account</h4>
+    </div>
+    <div class="card-body">
+        {% if not account.enabled %}
+            <p class="mb-0">Account connection is not configured. Public analysis is available below.</p>
+        {% elif account.error %}
+            <p>{{ account.error }}</p>
+            <p class="mb-0">Public analysis is available below.</p>
+        {% else %}
+            {% if account.entry_id %}
+                <p><strong>Connected</strong> · Entry ID {{ account.entry_id }}</p>
+                {% if account.expired %}
+                    <p>Saved access has expired. Reconnect to verify the live squad again.</p>
+                {% endif %}
+            {% endif %}
+            <p>Analysis uses public FPL picks even when an account is connected.</p>
+            {% if account.authorize_url %}
+                <ol>
+                    <li><a href="{{ account.authorize_url }}" target="_blank" rel="noopener noreferrer">Open PL sign-in in a new tab</a>.</li>
+                    <li>Sign in on Premier League. Copy the full resulting address from that tab and paste it here within 10 minutes.</li>
+                </ol>
+                <form action="{{ url_for('fpl_account.change_account', action='callback') }}" method="POST" autocomplete="off" class="mb-2">
+                    <input type="hidden" name="csrf" value="{{ account.csrf }}">
+                    <label class="form-label" for="fplCallback">Premier League callback address</label>
+                    <input class="form-control mb-2" id="fplCallback" name="callback_url" type="url" required maxlength="8192" autocomplete="off" spellcheck="false">
+                    <button class="btn btn-primary" type="submit">Verify Connection</button>
+                </form>
+                <form action="{{ url_for('fpl_account.change_account', action='cancel') }}" method="POST" class="d-inline">
+                    <input type="hidden" name="csrf" value="{{ account.csrf }}">
+                    <button class="btn btn-outline-secondary" type="submit">Cancel</button>
+                </form>
+            {% endif %}
+            <form action="{{ url_for('fpl_account.change_account', action='start') }}" method="POST" class="d-inline">
+                <input type="hidden" name="csrf" value="{{ account.csrf }}">
+                <button class="btn btn-outline-primary" type="submit">
+                    {% if account.authorize_url %}Start Again{% elif account.entry_id %}Reconnect{% else %}Connect FPL Account{% endif %}
+                </button>
+            </form>
+            {% if account.entry_id %}
+                <form action="{{ url_for('fpl_account.change_account', action='disconnect') }}" method="POST" class="d-inline">
+                    <input type="hidden" name="csrf" value="{{ account.csrf }}">
+                    <button class="btn btn-outline-danger" type="submit">Disconnect</button>
+                </form>
+            {% endif %}
+        {% endif %}
+    </div>
+</div>

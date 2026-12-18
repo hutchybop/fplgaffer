@@ -3,13 +3,26 @@ import sys
 import json
 import re
 import time
-from flask import Flask, render_template, request, redirect, url_for, session, flash
 from dotenv import load_dotenv
+from flask import (
+    Flask,
+    Response,
+    flash,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+
+from config.account_views import account_card, init_account, private_account_response
 
 load_dotenv()
 
 app = Flask(__name__)
-app.secret_key = os.getenv("SECRET_KEY", "fpl-gaffer-secret-key")
+configured_secret = os.getenv("SECRET_KEY", "").strip()
+app.secret_key = configured_secret or "fpl-gaffer-secret-key"
+init_account(app, configured_secret)
 NAV_DEADLINE_CACHE_TTL = 300
 _nav_deadline_cache = {
     "timestamp": 0,
@@ -557,10 +570,14 @@ def parse_report_content(content):
 
 
 @app.route("/")
-def index():
+def index() -> Response:
     reports = get_reports()
     team_id = constants.TEAM_ID or ""
-    return render_template("index.html", reports=reports, team_id=team_id)
+    account = account_card()
+    response = app.make_response(
+        render_template("index.html", reports=reports, team_id=team_id, account=account)
+    )
+    return private_account_response(response) if account["enabled"] else response
 
 
 @app.route("/favicon.ico")
@@ -631,4 +648,8 @@ def delete_report(filename):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "3006")), debug=True)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "3006")),
+        debug="fpl_account" not in app.extensions,
+    )

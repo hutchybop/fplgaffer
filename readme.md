@@ -112,6 +112,56 @@ python3 web.py
 
 Then open `http://localhost:3006` and choose Transfer or Wildcard mode in the UI.
 
+### Optional: connect a Premier League account
+
+Connected mode is for a **private, single-user deployment**. Before enabling it,
+require operator-only access to the entire app, including report history and
+direct access to the container. For Docker behind Nginx Proxy Manager, use HTTPS
+and an operator-only access policy for every route, publish no app port, and
+restrict who can reach the app on its Docker network. A LAN hostname alone
+doesn't restrict access. Keep Flask debug mode off and disable request-body
+logging for the app at the proxy and in any monitoring tools.
+
+Set these in the operator's `.env`, then recreate the container to load them:
+
+```dotenv
+FPL_OIDC_CLIENT_ID=bfcbaf69-aade-4c1b-8f00-c1cb8a193030
+FPL_OIDC_REDIRECT_URI=https://fantasy.premierleague.com/a/login
+```
+
+Set `SECRET_KEY` to a stable, private random value of at least 32 characters
+(generate one locally with `python -c 'import secrets; print(secrets.token_hex(32))'`).
+The client ID above is public configuration for FPL's web client; `/a/login`
+is the redirect used in this repo's prototype. PL can change what its client
+permits. The app also accepts the `/en/a/login` landing address and exchanges the
+code using the original configured URI. Your own app hostname is not a PL callback.
+
+The Compose example keeps `account.sqlite3` on the private `fpl_account` volume
+at `/app/account-data`, separate from reports. Keep that volume across restarts
+and restrict Docker host and backup access. An existing bind mount used instead
+must be owned by the app process, with directory mode `0700`. Disconnect removes
+the saved connection locally. It does not sign you out of Premier League.
+
+To check the deployment:
+
+1. On the Docker host, build this checkout with `docker build -t fplgaffer:phase1 .`.
+   Set the Compose service's `image` to `fplgaffer:phase1`, keep the existing
+   reports mount, and add the `fpl_account` mount from the example. With the
+   private access policy and `.env` in place, run
+   `docker compose up -d --force-recreate fplgaffer`.
+2. Open the private HTTPS app. Choose **Connect FPL Account**, then **Open PL
+   sign-in in a new tab**. Sign in on the PL tab and copy the full resulting
+   address into the FPLGaffer form within 10 minutes. Submit **Verify Connection**.
+   Expect **Connected** and your verified entry ID after the live squad read.
+3. Restart the container (`docker compose restart fplgaffer`) and
+   reload the app. Expect the same **Connected** status and entry ID.
+4. Choose **Disconnect**. Expect the entry ID to disappear and **Connect FPL
+   Account** to return. Run a public analysis with the configured `FPL_TEAM_ID`
+   and open an existing report from history. Both should still work.
+
+Analysis continues to use public picks. If the saved access token expires,
+select **Reconnect** to verify the live squad again.
+
 ---
 
 ## 🧩 Example Output (Transfer Mode)

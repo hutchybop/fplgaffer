@@ -10,6 +10,7 @@ services:
 
     volumes:
       - ./reports:/app/reports
+      - fpl_account:/app/account-data
 
     healthcheck:
       test:
@@ -36,3 +37,6 @@ services:
 networks:
   npm_network:
     external: true
+
+volumes:
+  fpl_account:
