@@ -1,51 +1,50 @@
-"""Optional, constrained AI commentary on locally validated football options."""
+"""Ground live free-transfer recommendations in the upcoming gameweek."""
 
-from typing import Optional
-
-from ai import ai_advisor
+from ai import live_commentary
 from models.free_transfers import FreeTransferPlan
+from utils.free_transfer_report import format_moves
 
-FREE_TRANSFER_PROMPT = """You assess Fantasy Premier League free transfer bundles.
-The options have already been validated and scored for the target gameweek.
-Compare them with Hold. Never propose different players, transfers, or chips.
-Return only {"option_id": "<supplied ID>", "reason": "<reason code>"}.
-Use "save_transfer" for Hold, or "projected_gain" for a bundle with a positive
-gain over Hold. Choose Hold if the gain seems too small to justify a transfer.
-Do not include free text.
+FREE_TRANSFER_PROMPT = """Recommend a Fantasy Premier League free transfer option.
+Consider the gain this gameweek and the value of keeping free transfers.
 """
 
 
-def explain(plan: FreeTransferPlan, gameweek: int, names: dict) -> Optional[str]:
-    """Send scored options and public football data; render validated selections."""
-    if not plan.bundles:
-        return None
-    options = (plan.hold, *plan.bundles)
-    payload = {
-        "target_gameweek": gameweek,
-        "options": [
-            {
-                "option_id": bundle.option_id,
-                "xi_points": bundle.projected_points,
-                "gain_vs_hold": plan.gain(bundle),
-                "moves": [
-                    {"out": names[out], "in": names[inc]} for out, inc in bundle.moves
-                ],
-            }
-            for bundle in options
-        ],
-    }
-    selection = ai_advisor.request_transfer_selection(payload, FREE_TRANSFER_PROMPT)
-    if selection is None:
-        return None
-    selected = next(
-        (bundle for bundle in options if bundle.option_id == selection["option_id"]),
-        None,
+def explain(
+    plan: FreeTransferPlan, gameweek: int, names: dict
+) -> live_commentary.Commentary:
+    """Offer Hold and displayed moves with a positive gain as eligible picks."""
+    best = plan.best_no_hit
+    save_transfer = (
+        f"Save your free transfers for later ({plan.allowance.remaining} available)."
     )
-    if selected == plan.hold and selection["reason"] == "save_transfer":
-        return "AI pick: Hold — the projected gains may not justify changing the squad."
-    if selected and selection["reason"] == "projected_gain" and plan.gain(selected) > 0:
-        return (
-            f"AI pick: {selected.option_id} — projects {plan.gain(selected):+.2f} "
-            f"XI points over Hold using {selected.transfer_count} free transfer(s)."
+    facts = {
+        "hold_projection": (
+            f"Hold projects {plan.hold.projected_points:.2f} XI points "
+            f"in GW {gameweek}."
+        ),
+        "save_transfer": save_transfer,
+    }
+    if best.moves:
+        facts["weekly_leader"] = (
+            f"{format_moves(best, names)} leads this week at "
+            f"{plan.gain(best):+.2f} projected points vs Hold."
         )
-    return None
+    else:
+        facts["no_weekly_gain"] = "No displayed free move improves on Hold."
+    picks = {plan.hold.option_id: ("save_transfer", f"Hold\n{save_transfer}")}
+    for bundle in plan.bundles:
+        gain = plan.gain(bundle)
+        if gain > 0:
+            picks[bundle.option_id] = (
+                "projected_gain",
+                f"{format_moves(bundle, names)}\n"
+                f"Projects {gain:+.2f} points vs Hold in GW {gameweek}, "
+                f"using {bundle.transfer_count} of {plan.allowance.remaining} free.",
+            )
+    return live_commentary.explain(
+        FREE_TRANSFER_PROMPT,
+        facts,
+        picks,
+        {bundle.option_id for bundle in (plan.hold, *plan.bundles)},
+        gameweek=gameweek,
+    )

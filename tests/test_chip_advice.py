@@ -2,6 +2,7 @@ import json
 import re
 from collections import Counter
 from copy import deepcopy
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -35,6 +36,7 @@ from test_fpl_account import (
     _start,
 )
 from test_free_transfers import ELEMENTS, TARGET, live_data
+from utils import chip_report
 
 # These are synthetic data using the observed /my-team field names.
 EVENTS = [TARGET, *({"id": week} for week in range(10, 13))]
@@ -198,6 +200,100 @@ def test_baseline_chip_points_with_double_blank_and_uncertain_captain() -> None:
     assert tc.score == 18
     assert results["3xc"].decision == "Play"
     assert sum(a.decision == "Play" for a in results.values()) == 1
+    names = {p["id"]: p["web_name"] for p in players}
+    output = StringIO()
+    chip_report.write_chips(
+        output,
+        tuple(results.values()),
+        names,
+        web.live_commentary.Commentary(failure="The AI provider timed out."),
+        captain_id=baseline.captain_id,
+    )
+    section, _ = chip_report.extract_chips(output.getvalue())
+    assert section["notes"][:6] == [
+        "Recommendation",
+        "Triple Captain: Play · +18.00 extra pts (GW 9) · expires GW 19",
+        "Bench Boost: Hold · +1.50 extra pts (GW 9) · expires GW 19",
+        "What using it means",
+        f"{names[8]} gets triple captain points.",
+        "Comparisons",
+    ]
+    assert section["notes"][-2:] == [
+        "AI Commentary",
+        "AI commentary unavailable: The AI provider timed out.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected_notes"),
+    [
+        (
+            "Play",
+            [
+                "What using it means",
+                "Suggested temporary squad: your original squad and bank "
+                "return next week.",
+                "Out: Old player",
+                "In: New player",
+                "Playing Free Hit in GW 19 blocks the new Free Hit in GW 20.",
+            ],
+        ),
+        ("Hold", []),
+    ],
+)
+def test_free_hit_details_and_commentary_order(
+    decision: str, expected_notes: list
+) -> None:
+    assessment = chip_advice.ChipAssessment(
+        chip_advice.ChipAvailability("freehit", "Available", 19, ""),
+        chip_advice.ChipScenario((19,), "FT-1-1", (64.30,), (74.70,), squad=(2,)),
+        decision,
+    )
+    output = StringIO()
+    chip_report.write_chips(
+        output,
+        (assessment,),
+        {1: "Old player", 2: "New player"},
+        web.live_commentary.Commentary(
+            observations=(("freehit", "Free Hit: Example observation."),)
+        ),
+        squad_ids=(1,),
+    )
+    section, _ = chip_report.extract_chips(output.getvalue())
+    notes = section["notes"]
+    recommendation = ["No chip recommended."] if decision == "Hold" else []
+    assert notes[: notes.index("Comparisons")] == [
+        "Recommendation",
+        *recommendation,
+        f"Free Hit: {decision} · +10.40 extra pts (GW 19) · expires GW 19",
+        *expected_notes,
+    ]
+    assert notes.index("Free Hit vs FT-1-1: GW 19: 64.30 → 74.70.") < notes.index(
+        "AI Commentary"
+    )
+    assert notes[-1] == "AI commentary: Free Hit: Example observation."
+
+
+def test_no_available_chips_has_no_usage_or_comparison_notes() -> None:
+    output = StringIO()
+    chip_report.write_chips(
+        output,
+        (
+            chip_advice.ChipAssessment(
+                chip_advice.ChipAvailability("bboost", "Unavailable", 19, "Used.")
+            ),
+        ),
+        {},
+        web.live_commentary.Commentary(failure="The AI provider timed out."),
+    )
+    section, _ = chip_report.extract_chips(output.getvalue())
+    assert section["notes"] == [
+        "Recommendation",
+        "No chip is confirmed available to play.",
+        "AI Commentary",
+        "AI commentary unavailable: The AI provider timed out.",
+    ]
+    assert section["tables"][0]["rows"][0][:2] == ["Bench Boost", "Unavailable"]
 
 
 def test_rebuilds_are_affordable_and_compare_different_horizons() -> None:
@@ -271,9 +367,9 @@ def test_missing_finances_projection_schedule_and_free_hit_reversion() -> None:
     "reply",
     [
         "bad JSON",
-        '{"option_id":"unknown","reason":"keep_chip"}',
-        '{"option_id":"bboost","reason":"projected_gain","text":"arbitrary"}',
-        '{"option_id":"bboost","reason":[]}',
+        '{"pick":{"option_id":"unknown","reason":"keep_chip"}}',
+        '{"pick":{"option_id":"bboost","reason":"projected_gain","text":"arbitrary"}}',
+        '{"pick":{"option_id":"bboost","reason":[]}}',
     ],
 )
 def test_rejects_bad_chip_ai(monkeypatch: pytest.MonkeyPatch, reply: str) -> None:
@@ -281,15 +377,16 @@ def test_rejects_bad_chip_ai(monkeypatch: pytest.MonkeyPatch, reply: str) -> Non
     results, *_ = assess(payload)
     provider = Mock(return_value=reply)
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
-    monkeypatch.setattr(web.ai_advisor, "ai_fpl_helper", provider)
-    assert chip_explanation.explain(tuple(results.values())) is None
+    monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
+    monkeypatch.setattr(web.ai_advisor, "request_ai_text", provider)
+    comment = chip_explanation.explain(tuple(results.values()))
+    report = comment.render("Bench Boost: Hold")
+    assert "AI note" not in report
+    assert "Planner summary: Bench Boost: Hold" in report
+    assert "arbitrary" not in report
     prompt_data = json.loads(provider.call_args.args[0])
-    assert set(prompt_data) == {"availability", "scenarios"}
-    assert prompt_data["scenarios"][0]["decision"] == "Hold"
-    provider.return_value = '{"option_id":"bboost","reason":"projected_gain"}'
-    assert chip_explanation.explain(tuple(results.values())) is None
-    provider.return_value = '{"option_id":"bboost","reason":"keep_chip"}'
-    assert "AI note — Bench Boost" in chip_explanation.explain(tuple(results.values()))
+    assert prompt_data["facts"]["bboost"].startswith("Bench Boost:")
+    assert prompt_data["eligible_picks"][0]["reason"] == "keep_chip"
 
 
 def test_connected_weekly_refresh_fallback_history_and_reconnect(
@@ -332,11 +429,23 @@ def test_connected_weekly_refresh_fallback_history_and_reconnect(
 
     path, live = report("live")
     assert path.startswith("/report/")
-    assert (
-        "Live account (editable squad)" in live
-        and "Free transfers remaining: 2" in live
+    assert "Live account (editable squad)" in live and "Planner summary:" in live
+    assert "<li>Free Transfers: 2</li>" in live
+    chip_card = live.split("Chip advice", 1)[1]
+    chip_blocks = (
+        "Recommendation</h5>",
+        "Wildcard: Play",
+        "What using it means</h5>",
+        "Suggested permanent squad rebuild:",
+        "Out:",
+        "In:",
+        "Comparisons</h5>",
+        "Wildcard vs",
+        "AI Commentary</h5>",
+        "<caption>Chip status and opportunity scores</caption>",
     )
-    assert "Chip advice" in live and "Wildcard scenario squad" in live
+    positions = [chip_card.index(block) for block in chip_blocks]
+    assert positions == sorted(positions)
     assert "Bench Boost" in live and "AI note" not in live
     assert mocked.call_args_list[-2].kwargs["headers"] == {
         "x-api-authorization": f"Bearer {ROTATED_ACCESS}"
@@ -376,13 +485,14 @@ def test_connected_weekly_refresh_fallback_history_and_reconnect(
     )
     invalid_ai = Mock(return_value="unvalidated provider response")
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
-    monkeypatch.setattr(web.ai_advisor, "ai_fpl_helper", invalid_ai)
+    monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
+    monkeypatch.setattr(web.ai_advisor, "request_ai_text", invalid_ai)
     _, reconnected = report("live")
     assert "Live account (editable squad)" in reconnected
-    assert "Wildcard scenario squad" in reconnected
+    assert "Suggested permanent squad rebuild:" in reconnected
     assert "unvalidated provider response" not in reconnected
     assert any(
-        call.args[1] == chip_explanation.CHIP_PROMPT
+        call.args[1].startswith(chip_explanation.CHIP_PROMPT)
         for call in invalid_ai.call_args_list
     )
     assert all(

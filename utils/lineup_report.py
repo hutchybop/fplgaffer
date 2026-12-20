@@ -38,12 +38,6 @@ def write_lineup(
         f"{recommendation.projected_points:.2f} pts before captaincy or autosubs.",
         file=output,
     )
-    print(
-        "Projected points account for availability. Form and points per game are "
-        "fallbacks; no projection means zero for ranking. "
-        "Outfield autosubs enter in bench order only when the formation stays legal.",
-        file=output,
-    )
     print("Starting XI", file=output)
     roles = {
         recommendation.captain_id: "Captain",
@@ -71,6 +65,6 @@ def extract_lineup(content: str) -> Tuple[Optional[dict], str]:
             tables.append({"caption": line, "headers": HEADERS, "rows": []})
         elif tables:
             tables[-1]["rows"].append(line.split("\t"))
-        else:
+        elif not line.startswith("Projected points account for availability."):
             notes.append(line)
     return {"title": TITLE, "notes": notes, "tables": tables}, rest

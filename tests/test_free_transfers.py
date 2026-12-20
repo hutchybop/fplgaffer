@@ -245,10 +245,13 @@ def test_next_move_must_fix_club_overflow_but_holding_is_allowed() -> None:
 @pytest.mark.parametrize(
     "output,expected",
     [
-        ('{"option_id":"Hold","reason":"save_transfer"}', "AI pick: Hold"),
-        ('{"option_id":"FT-2-1","reason":"projected_gain"}', "AI pick: FT-2-1"),
-        ('{"option_id":"unknown","reason":"projected_gain"}', None),
-        ('{"option_id":"Hold","reason":"projected_gain"}', None),
+        ({"option_id": "Hold", "reason": "save_transfer"}, "Hold"),
+        (
+            {"option_id": "FT-2-1", "reason": "projected_gain"},
+            "Mock P03 → Mock P21; Mock P08 → Mock P22",
+        ),
+        ({"option_id": "unknown", "reason": "projected_gain"}, None),
+        ({"option_id": "Hold", "reason": "projected_gain"}, None),
         ("not JSON", None),
         (RuntimeError("mock-private-error"), None),
     ],
@@ -259,6 +262,8 @@ def test_live_report_with_mocked_upstream_and_ai(
     output: object,
     expected: Optional[str],
 ) -> None:
+    if isinstance(output, dict):
+        output = json.dumps({"pick": output, "observations": ["weekly_leader"]})
     ai = (
         Mock(side_effect=output)
         if isinstance(output, Exception)
@@ -270,10 +275,11 @@ def test_live_report_with_mocked_upstream_and_ai(
     monkeypatch.setattr(requests, "request", fake_fpl)
     monkeypatch.setattr(requests, "get", lambda url, **kw: fake_fpl("GET", url, **kw))
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
-    monkeypatch.setattr(web.ai_advisor, "ai_fpl_helper", ai)
+    monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
+    monkeypatch.setattr(web.ai_advisor, "request_ai_text", ai)
 
     html = run_report(web.app.test_client(), source="live", num_replacements=15)
-    assert "Free transfers remaining: 2." in html
+    assert "Projected points account for availability." not in html
     starting_xi = html.split("<caption>Starting XI</caption>")[1].split("</table>")[0]
     baseline_names = set(re.findall(r"Mock P\d+", starting_xi))
     comparison = html.split("<caption>Hold and free transfer bundles</caption>")[
@@ -284,21 +290,53 @@ def test_live_report_with_mocked_upstream_and_ai(
     assert set(re.findall(r"Replace: (Mock P\d+)", html)) <= baseline_names
     assert "Mock P03 → Mock P21; Mock P08 → Mock P22" in comparison
 
-    assert (expected in html) if expected else "AI pick:" not in html
+    free_card = html.split(">Free transfer comparison", 1)[-1].split(
+        "Paid transfer assessment", 1
+    )[0]
+    if expected:
+        assert re.search(
+            rf"<strong>AI Recommendation:</strong></p>\s*"
+            rf'<p class="mb-2">{re.escape(expected)}</p>\s*'
+            r'<p class="mb-2">(?:Save your|Projects )',
+            free_card,
+        )
+    else:
+        assert "<strong>AI Recommendation:</strong>" not in free_card
     (args,) = [
         call.args
         for call in ai.call_args_list
-        if call.args[1].startswith(
-            "You assess Fantasy Premier League free transfer bundles."
-        )
+        if call.args[1].startswith(web.free_transfer_advice.FREE_TRANSFER_PROMPT)
     ]
     payload = json.loads(args[0])
-    assert {option["option_id"] for option in payload["options"]} >= {"Hold", "FT-2-1"}
-    assert {key for option in payload["options"] for key in option} == {
-        "option_id",
-        "moves",
-        "xi_points",
-        "gain_vs_hold",
+    assert {option["option_id"] for option in payload["eligible_picks"]} >= {
+        "Hold",
+        "FT-2-1",
     }
+    assert "leads this week" in payload["facts"]["weekly_leader"]
     assert str(LIVE_ENTRY) not in args[0]
     assert "mock-private-error" not in html
+
+
+def test_live_report_without_starting_xi_explains_missing_transfer_data(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(web.app.extensions, "fpl_account", connected_account())
+    monkeypatch.setattr(web, "_nav_deadline_cache", {"timestamp": 0, "data": {}})
+    monkeypatch.setattr(requests, "request", fake_fpl)
+    monkeypatch.setattr(requests, "get", lambda url, **kw: fake_fpl("GET", url, **kw))
+    monkeypatch.setattr(
+        web.lineup,
+        "recommend_lineup",
+        Mock(side_effect=lineup.LineupUnavailable("No XI")),
+    )
+    ai = Mock(return_value='{"pick":null,"observations":["bboost"]}')
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
+    monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
+    monkeypatch.setattr(web.ai_advisor, "request_ai_text", ai)
+
+    html = run_report(web.app.test_client(), source="live", num_replacements=0)
+    assert html.count("AI commentary unavailable: No planner data to explain.") == 2
+    assert html.count("Planner summary: The transfer comparison needs a projected") == 2
+    assert "No chip is confirmed available to play." in html
+    ai.assert_called_once()

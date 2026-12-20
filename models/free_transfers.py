@@ -1,4 +1,4 @@
-"""Score weekly free and paid transfers from a fixed baseline XI."""
+"""Compare legal free and paid transfer bundles from a fixed baseline sale pool."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -181,6 +181,12 @@ def _search(
         if "team" in player
     }
     buys = _buy_pool(players, projections, owned)
+
+    def weekly_score(squad: FrozenSet[int]) -> float:
+        return lineup.xi_points(
+            lineup.select_starting_xi(projections[p] for p in squad)
+        )
+
     outgoing_prices = sorted(sales.items())
     front = [_Candidate(frozenset(), frozenset(), bank, 0.0)]
     bundles = []
@@ -205,10 +211,7 @@ def _search(
                     seen.add(key)
                     balance = parent.bank + sale_price - players[incoming]["now_cost"]
                     squad = (owned - sold) | bought
-                    starters = lineup.select_starting_xi(projections[p] for p in squad)
-                    candidate = _Candidate(
-                        sold, bought, balance, lineup.xi_points(starters)
-                    )
+                    candidate = _Candidate(sold, bought, balance, weekly_score(squad))
                     scored.append(candidate)
                     if balance >= 0 and legal_clubs(squad, clubs):
                         legal.append(candidate)
@@ -263,7 +266,7 @@ def plan_weekly_transfers(
     *,
     include_paid: bool = True,
 ) -> Tuple[FreeTransferPlan, Optional[PaidTransferPlan]]:
-    """Run one search and compare the paid sizes against the best no-hit score."""
+    """Compare free and paid options for the upcoming gameweek."""
     allowance = free_allowance(snapshot, target_event)
     hold = TransferBundle("Hold", (), baseline.projected_points, snapshot.bank)
     transfers = snapshot.transfers
@@ -293,9 +296,14 @@ def plan_weekly_transfers(
             if max_moves == free_moves:
                 paid_notice = "The gameweek transfer cap has been reached."
 
-    bundles, notice = _legal_bundles(
-        snapshot, baseline, elements, target_event, fixtures, max_moves, free_moves
-    )
+    bundles = ()
+    notice = ""
+    if max_moves:
+        players = {player["id"]: player for player in elements}
+        projections = lineup.project_players(players.values(), target_event, fixtures)
+        bundles, notice = _legal_bundles(
+            snapshot, baseline, players, projections, max_moves, free_moves
+        )
     free = FreeTransferPlan(
         allowance,
         hold,
@@ -319,27 +327,23 @@ def plan_weekly_transfers(
         no_hit,
         tuple(sorted(paid, key=lambda option: -option.net_gain)),
         incurred,
-        paid_notice,
+        paid_notice or notice,
     )
 
 
 def _legal_bundles(
     snapshot: SquadSnapshot,
     baseline: lineup.LineupRecommendation,
-    elements: Iterable[dict],
-    target_event: dict,
-    fixtures: Iterable[dict],
+    players: Dict[int, dict],
+    projections: Dict[int, lineup.PlayerProjection],
     max_moves: int,
     free_moves: int,
 ) -> Tuple[Tuple[TransferBundle, ...], str]:
     """Prepare a shared legal squad search for each requested transfer count."""
-    if not max_moves:
-        return (), ""
     if snapshot.bank is None:
         return (), "Live bank unavailable."
 
     owned = frozenset(snapshot.player_ids)
-    players = {player["id"]: player for player in elements}
     if any(
         type(players[p].get("team")) is not int or players[p]["team"] <= 0
         for p in owned
@@ -359,7 +363,6 @@ def _legal_bundles(
         if len(sales) < len(starter_ids)
         else ""
     )
-    projections = lineup.project_players(players.values(), target_event, fixtures)
     bundles = _search(
         owned,
         sales,

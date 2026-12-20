@@ -35,7 +35,13 @@
     </div>
     <div class="card-body">
         {% for note in section.notes %}
-        <p>{{ note }}</p>
+        {% if note in section.note_headings|default([]) %}
+        <h5 class="mt-3 mb-2 text-info">{{ note }}</h5>
+        {% elif note.startswith('AI Recommendation:') %}
+        <p class="mb-1"><strong>AI Recommendation:</strong>{{ note['AI Recommendation:'|length:] }}</p>
+        {% else %}
+        <p class="mb-2">{{ note }}</p>
+        {% endif %}
         {% endfor %}
 
         {% if section.tables %}

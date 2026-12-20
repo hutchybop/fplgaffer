@@ -157,15 +157,23 @@ def test_live_uses_verified_entry_and_sale_price(
     upstream.reset_mock()
 
     live = run_report(client, source="live", team_id=OTHER_ENTRY, num_replacements=15)
-    assert "Source: Live account (editable squad)" in live
-    assert "Bank: £0.7m" in live
-    assert "Snapshot gameweek: Unknown" in live
-    assert "Target gameweek: GW 9" in live
+    details = live.split('<div class="alert alert-info">', 1)[1].split("</div>", 1)[0]
+    assert re.findall(r"<li>(.*?)</li>", details) == [
+        "Target gameweek: GW 9",
+        "Source: Live account (editable squad)",
+        "Bank: £0.7m",
+        "Free Transfers: Unknown",
+    ]
     assert "Fixture P16" in live
     assert "Lineup recommendation" in live and "<caption>Starting XI</caption>" in live
     assert "Fixture P01" not in live
     assert "Fixture P21" in live  # Costs 52, exactly bank (7) plus sale price (45).
     assert "Fixture P17" not in live  # Costs 53, below bank plus market price (57).
+    assert re.search(
+        r"Top Recommendations:</strong>\s*<pre[^>]*>"
+        r"1\. Fixture P21 - £0\.7m more \(Rating: [\d.]+\)",
+        live,
+    )
     assert [call.args[1] for call in upstream.call_args_list] == [
         web.constants.BOOTSTRAP_URL,
         LIVE_URL,
@@ -179,6 +187,9 @@ def test_live_uses_verified_entry_and_sale_price(
     with client.session_transaction() as cookie:
         assert set(cookie) == {"fpl_browser", "fpl_csrf", "current_report"}
     report = (tmp_path / "reports" / "GW_9_report.txt").read_text()
+    assert "1. Fixture P21 - £0.7m more (Rating:" in report
+    reopened = client.get("/report/GW_9_report.txt").text
+    assert "1. Fixture P21 - £0.7m more (Rating:" in reopened
     captured = capsys.readouterr()
     for private in (str(LIVE_ENTRY), ACCESS, PRIVATE_MARKER):
         assert all(
@@ -277,6 +288,7 @@ def test_missing_live_sale_price_does_not_use_market_price(analysis: tuple) -> N
     assert "Bank: £0.7m" in report
     assert "Sale price unavailable; affordability not checked." in report
     assert "Fixture P17" not in report and "Fixture P21" not in report
+    assert "Top Recommendations:" not in report
 
 
 @pytest.mark.parametrize(

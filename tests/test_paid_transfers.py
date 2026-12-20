@@ -5,13 +5,16 @@ from pathlib import Path
 from typing import Optional
 from unittest.mock import Mock
 
+import httpx
 import pytest
 import requests
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 import web
 from ai import paid_transfer_advice
 from models import free_transfers, lineup
 from models.squad_snapshot import SquadSnapshot
+from test_chip_advice import chip_row
 from test_free_transfers import ELEMENTS, TARGET, element, fake_fpl, live_data
 from test_squad_analysis import LIVE_ENTRY, LIVE_URL, PUBLIC_ENTRY, connected_account
 from utils import free_transfer_report
@@ -26,14 +29,40 @@ def hit_elements(forward_points: int = 10) -> list:
     ]
 
 
+HIT_SCHEDULE = [
+    {
+        "event": gw,
+        "team_h": home,
+        "team_a": home + 1,
+        "finished": False,
+        "kickoff_time": None,
+        "team_h_difficulty": 3,
+        "team_a_difficulty": 3,
+    }
+    for gw in range(9, 13)
+    for home in range(1, 8, 2)
+]
+
+
+def hit_elements_with_form(forward_points: int = 10) -> list:
+    return [
+        {**p, "form": p["ep_next"], "points_per_game": p["ep_next"]}
+        for p in hit_elements(forward_points)
+    ]
+
+
 def evaluate(
-    payload: dict, elements: Optional[list] = None, source: str = "live"
+    payload: dict,
+    elements: Optional[list] = None,
+    source: str = "live",
+    fixtures: Optional[list] = None,
 ) -> tuple:
     elements = hit_elements() if elements is None else elements
+    fixtures = fixtures or []
     snapshot = SquadSnapshot.from_fpl(payload, source, LIVE_ENTRY, 0)
-    baseline = lineup.recommend_lineup(snapshot.player_ids, elements, TARGET)
+    baseline = lineup.recommend_lineup(snapshot.player_ids, elements, TARGET, fixtures)
     free, paid = free_transfers.plan_weekly_transfers(
-        snapshot, baseline, elements, TARGET, []
+        snapshot, baseline, elements, TARGET, fixtures
     )
     return baseline, free, paid
 
@@ -52,14 +81,24 @@ def test_hit_is_compared_to_best_free_instead_of_hold(
     assert (best.gross_gain, best.incremental_cost, best.net_gain) == (net + 4, 4, net)
     output = StringIO()
     names = {p["id"]: p["web_name"] for p in elements}
-    free_transfer_report.write_paid_comparison(output, paid, 9, names, None)
-    assert ("No displayed hit is projected to beat" in output.getvalue()) == (net <= 0)
+    free_transfer_report.write_paid_comparison(output, paid, names, None)
+    section, _ = free_transfer_report.extract_paid_comparison(output.getvalue())
+    assert section["tables"][0]["rows"][0][3:6] == [
+        f"{net + 4:+.4f}",
+        "4",
+        f"{net:+.4f}",
+    ]
 
 
 def test_incurred_hit_is_separate_and_paid_options_rank_by_net() -> None:
     _, free, paid = evaluate(live_data(limit=1, made=3), hit_elements(8))
     assert paid.baseline == free.hold
     assert paid.incurred_cost == 8
+    output = StringIO()
+    names = {p["id"]: p["web_name"] for p in hit_elements(8)}
+    free_transfer_report.write_paid_comparison(output, paid, names, None)
+    assert "Estimated points already incurred: 8." in output.getvalue()
+    assert "excluded from the comparison." in output.getvalue()
     best = paid.options[0]
     assert (best.bundle.transfer_count, best.incremental_cost, best.net_gain) == (
         1,
@@ -150,9 +189,14 @@ def test_paid_bundles_share_free_legality_and_allow_funded_upgrades() -> None:
 def hit_upstream(method: str, url: str, **kwargs: object) -> Mock:
     response = fake_fpl(method, url, **kwargs)
     if url == LIVE_URL:
-        response.json.return_value = live_data(limit=1)
+        response.json.return_value = {
+            **live_data(limit=1),
+            "chips": [chip_row("bboost")],
+        }
     elif url == web.constants.BOOTSTRAP_URL:
-        response.json.return_value["elements"] = hit_elements()
+        response.json.return_value["elements"] = hit_elements_with_form()
+    elif url == web.constants.FIXTURE_URL:
+        response.json.return_value = HIT_SCHEDULE
     return response
 
 
@@ -165,50 +209,137 @@ def mock_report(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mock:
     monkeypatch.setattr(
         requests, "get", lambda url, **kw: hit_upstream("GET", url, **kw)
     )
-    monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
-    ai = Mock(return_value='{"option_id":"Hit-2-1","reason":"net_gain"}')
-    monkeypatch.setattr(web.ai_advisor, "ai_fpl_helper", ai)
-    return ai
+    client = Mock()
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (True, client))
+    monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-6.2-sol")
+    return client.with_options.return_value.responses.create
 
 
-def test_report_arithmetic_is_identical_with_and_without_ai(
-    mock_report: Mock, monkeypatch: pytest.MonkeyPatch
+def test_live_report_preserves_commentary_and_numbers_across_ai_outcomes(
+    mock_report: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client = web.app.test_client()
-    enabled = client.post("/analyze", data={"source": "live"}, follow_redirects=True)
-    html = enabled.get_data(as_text=True)
-    assert "AI hit assessment: Hit-2-1" in html
-    assert "Best no-hit plan found: FT-1-1" in html
-    assert "Estimated points already incurred: 0" in html
-    payload, prompt, *_ = mock_report.call_args.args
-    assert prompt == paid_transfer_advice.PAID_TRANSFER_PROMPT
-    assert str(LIVE_ENTRY) not in payload
-    data = json.loads(payload)
-    assert set(data) == {"target_gameweek", "best_no_hit", "paid_options"}
-    assert set(data["best_no_hit"]) == {"option_id", "moves", "xi_points"}
-    best = data["paid_options"][0]
-    assert set(best) == {
-        "option_id",
-        "moves",
-        "xi_points",
-        "gross_gain_vs_no_hit",
-        "incremental_cost",
-        "net_gain_vs_no_hit",
-    }
+    chosen_facts = ("save_transfer", "one_week_charge", "bboost")
 
-    def paid_table(report: str) -> str:
-        return report.split("<caption>Paid bundles compared")[1].split("</table>")[0]
+    def reply(*, input: list, **kwargs: object) -> Mock:
+        # GPT-6.2 rejects custom sampling parameters before reading the prompt.
+        if "temperature" in kwargs:
+            request = httpx.Request("POST", "https://example.test/zen/v1/responses")
+            raise APIStatusError(
+                "Unsupported parameter: temperature",
+                response=httpx.Response(400, request=request),
+                body=None,
+            )
+        payload = json.loads(input[1]["content"])
+        assert str(LIVE_ENTRY) not in input[1]["content"]
+        observations = [fact for fact in chosen_facts if fact in payload["facts"]]
+        assert len(observations) == 1
+        pick = payload["eligible_picks"][0]
+        if observations == ["one_week_charge"]:
+            assert "+1.00 projected pts net vs no hit in GW 9." in (
+                payload["facts"]["one_week_charge"]
+            )
+            pick = next(
+                p for p in payload["eligible_picks"] if p["reason"] == "net_gain"
+            )
+        return Mock(
+            output_text=json.dumps({"pick": pick, "observations": observations})
+        )
 
-    result = paid_table(html)
-    assert re.search(r">\+5\.0000</td>\s*<td>4</td>\s*<td>\+1\.0000</td>", result)
+    def generate() -> tuple:
+        response = client.post(
+            "/analyze", data={"source": "live"}, follow_redirects=True
+        )
+        assert response.request.path.startswith("/report/")
+        html = response.text
+        assert client.get(response.request.path).text == html
+        path = tmp_path / response.request.path.replace("/report/", "reports/", 1)
+        text = path.read_text(encoding="utf-8")
+        for forbidden in ("AI Response", "AI Recommendations", "mock-private-error"):
+            assert forbidden not in html and forbidden not in text
+        stable = "\n".join(
+            line
+            for line in text.split("TRANSFER MODE", 1)[0].splitlines()
+            if "\t" in line
+        )
+        return html, stable
+
+    mock_report.side_effect = reply
+    html, stable = generate()
+    assert "The AI provider rejected the request (HTTP 400)." not in html
+    assert re.search(
+        r"<strong>AI Recommendation:</strong></p>\s*[^<]*<p [^>]+>Hold", html
+    )
+    assert (
+        "<strong>AI Recommendation:</strong> Mock P03 → Mock P28; Mock P13 → Mock P23"
+        " — 4-pt hit, +1.00 projected pts net vs no hit in GW 9." in html
+    )
+    assert "Bench Boost: Hold ·" in html
+    assert "AI horizon preview:" not in html and "AI note —" not in html
+    assert "Compare options" not in html
+    assert html.count("AI commentary:") == 1
+    assert "Approximate search:" not in html and "Play margins:" not in html
+    for caption in (
+        "Hold and free transfer bundles",
+        "Paid bundles compared with the best no-hit plan",
+        "Chip status and opportunity scores",
+    ):
+        assert f"<caption>{caption}</caption>" in html
+    assert "horizon preview" not in html
+    assert re.search(r">\+5\.0000</td>\s*<td>4</td>\s*<td>\+1\.0000</td>", html)
+    assert "My Team" in html
+
+    mock_report.side_effect = None
+    mock_report.return_value = Mock(
+        output_text=json.dumps(
+            {
+                "pick": {"option_id": "mock-private-error", "reason": "unvalidated"},
+                "observations": [*chosen_facts, "mock-private-error"],
+            }
+        )
+    )
+    html, rejected = generate()
+    assert rejected == stable
+    for text in ("Save your free transfers", "Mock P03 → Mock P28", "Bench Boost:"):
+        assert f"AI commentary: {text}" in html
+    assert html.count("AI pick rejected: option not in the report.") == 3
+    assert "Planner summary:" not in html
+    assert "<strong>AI Recommendation:" not in html
+
+    request = httpx.Request("POST", "https://example.test")
+    for failure, reason in (
+        (None, "The AI provider returned an unusable reply."),
+        (
+            APIConnectionError(message="mock-private-error", request=request),
+            "The AI provider could not be reached.",
+        ),
+        (APITimeoutError(request=request), "The AI provider timed out."),
+        (
+            APIStatusError(
+                "mock-private-error",
+                response=httpx.Response(429, request=request),
+                body=None,
+            ),
+            "The AI provider rejected the request (HTTP 429).",
+        ),
+    ):
+        mock_report.side_effect = failure
+        mock_report.return_value = Mock(output_text="malformed mock-private-error")
+        html, failed = generate()
+        assert failed == stable
+        assert html.count(f"AI commentary unavailable: {reason}") == 3
+        assert html.count("Planner summary:") == 2
+        chip_card = html.split("Chip advice", 1)[1]
+        assert "Recommendation</h5>" in chip_card
+        assert "Bench Boost: Hold ·" in chip_card
+
     mock_report.reset_mock()
     monkeypatch.setattr(web.settings, "ai_client", lambda: (False, None))
-    disabled = client.post("/analyze", data={"source": "live"}, follow_redirects=True)
-    html = disabled.get_data(as_text=True)
-    assert paid_table(html) == result
-    assert "AI hit assessment:" not in html
+    html, disabled = generate()
+    assert disabled == stable
+    assert html.count("AI commentary unavailable: AI is disabled") == 3
+    assert html.count("Planner summary:") == 2
     mock_report.assert_not_called()
-    assert client.get(enabled.request.path).status_code == 200
     public = client.post(
         "/analyze",
         data={"source": "public", "team_id": PUBLIC_ENTRY},
@@ -216,10 +347,70 @@ def test_report_arithmetic_is_identical_with_and_without_ai(
     ).get_data(as_text=True)
     assert "Hypothetical individual replacements only" in public
     assert "Paid transfer assessment" not in public
-    assert all(
-        call.args[1] != paid_transfer_advice.PAID_TRANSFER_PROMPT
-        for call in mock_report.call_args_list
+    assert "AI commentary unavailable:" not in public
+    assert "<summary>Compare options</summary>" not in public
+    mock_report.assert_not_called()
+
+
+@pytest.mark.parametrize("made,paid_available", [(1, True), (20, False)])
+def test_zero_free_transfers_skip_free_advice_and_keep_paid_independent(
+    mock_report: Mock, monkeypatch: pytest.MonkeyPatch, made: int, paid_available: bool
+) -> None:
+    def upstream(method: str, url: str, **kwargs: object) -> Mock:
+        response = hit_upstream(method, url, **kwargs)
+        if url == LIVE_URL:
+            response.json.return_value["transfers"]["made"] = made
+        return response
+
+    monkeypatch.setattr(requests, "request", upstream)
+    monkeypatch.setattr(requests, "get", lambda url, **kw: upstream("GET", url, **kw))
+    free_ai = Mock()
+    monkeypatch.setattr(web.free_transfer_advice, "explain", free_ai)
+    search = Mock(wraps=free_transfers._search)
+    monkeypatch.setattr(free_transfers, "_search", search)
+    mock_report.return_value = Mock(
+        output_text='{"pick":null,"observations":["bboost"]}'
     )
+
+    response = web.app.test_client().post(
+        "/analyze", data={"source": "live"}, follow_redirects=True
+    )
+    assert response.request.path.startswith("/report/")
+    assert "0 free transfers left for GW 9 — nothing to show." in response.text
+    assert "<caption>Hold and free transfer bundles</caption>" not in response.text
+    assert ("<caption>Paid bundles compared" in response.text) == paid_available
+    assert "<caption>Chip status and opportunity scores</caption>" in response.text
+    assert search.call_count == int(paid_available)
+    if paid_available:
+        assert search.call_args.args[-1] == 0  # Every searched move costs points.
+    free_ai.assert_not_called()
+
+
+def test_legacy_report_hides_retired_previews_and_compare_toggles(
+    mock_report: Mock, tmp_path: Path
+) -> None:
+    path = tmp_path / "reports" / "GW_9_report.txt"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(
+        "Lineup recommendation\nProjected points account for availability.\n"
+        "Starting XI\nCaptain\tMock P01\n\n"
+        "Free transfer comparison\nCompare options:\nPreview: GW 9–12.\n"
+        "Hold and free transfer bundles\nFT-1-1\tMock P03 → Mock P28\n"
+        "Free transfer horizon preview\nFT-H-1-1\tArchived free preview\n\n"
+        "Paid transfer assessment\nCompare options:\nGW 9–12 preview.\n"
+        "Paid bundles compared with the best no-hit plan\n"
+        "Hit-2-1\tMock P13 → Mock P23\n"
+        "Paid transfer horizon preview\nHit-H-2-1\tArchived paid preview\n\n"
+        "Chip advice\nCompare options:\nChip status and opportunity scores\n"
+        "Bench Boost\tAvailable\n\n",
+        encoding="utf-8",
+    )
+    html = web.app.test_client().get(f"/report/{path.name}").text
+    for text in ("Starting XI", "FT-1-1", "Hit-2-1", "Bench Boost"):
+        assert text in html
+    for text in ("preview", "Compare options", "Projected points account"):
+        assert text not in html
+    mock_report.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -236,8 +427,42 @@ def test_ai_cannot_endorse_unvalidated_or_nonpositive_hits(
 ) -> None:
     elements = hit_elements(forward_points)
     _, _, paid = evaluate(live_data(limit=1), elements)
-    monkeypatch.setattr(
-        web.ai_advisor, "request_transfer_selection", Mock(return_value=selection)
-    )
     names = {p["id"]: p["web_name"] for p in elements}
-    assert paid_transfer_advice.explain(paid, TARGET["id"], names) is None
+    mock = Mock(
+        return_value=json.dumps(
+            {"pick": selection, "observations": ["one_week_charge"]}
+        )
+    )
+    monkeypatch.setattr(web.ai_advisor, "request_ai_text", mock)
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
+    monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
+    comment = paid_transfer_advice.explain(paid, TARGET["id"], names)
+    report = comment.render_recommendation("Paid comparison")
+    assert "AI Recommendation:" not in report
+    assert "AI pick rejected:" in report
+    assert "AI commentary: Mock P03 → Mock P28" in report
+
+
+def test_positive_one_week_hit_can_be_recommended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    elements = hit_elements()
+    _, _, paid = evaluate(live_data(limit=1), elements)
+    names = {p["id"]: p["web_name"] for p in elements}
+    assert paid.options[0].net_gain > 0
+    request = Mock(
+        return_value=json.dumps(
+            {
+                "pick": {"option_id": "Hit-2-1", "reason": "net_gain"},
+                "observations": ["one_week_charge"],
+            }
+        )
+    )
+    monkeypatch.setattr(web.ai_advisor, "request_ai_text", request)
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
+    monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
+    comment = paid_transfer_advice.explain(paid, TARGET["id"], names)
+    assert comment.render_recommendation("Paid comparison") == (
+        "AI Recommendation: Mock P03 → Mock P28; Mock P13 → Mock P23 — "
+        "4-pt hit, +1.00 projected pts net vs no hit in GW 9."
+    )

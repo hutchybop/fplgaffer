@@ -25,6 +25,7 @@ from ai import (
     ai_prompt,
     chip_explanation,
     free_transfer_advice,
+    live_commentary,
     paid_transfer_advice,
     wildcard_validator,
 )
@@ -126,6 +127,7 @@ def run_analysis(
         base_name = f"GW_{target_gw}_report"
     else:
         weights, base_name = constants.WC_WEIGHTS, "Wildcard_report"
+    use_live_account = snapshot is not None and snapshot.source == "live"
 
     output = StringIO()
     write = partial(print, file=output)
@@ -134,7 +136,7 @@ def run_analysis(
     if snapshot is None:
         write("Source: Manual Wildcard budget (no squad snapshot)")
     else:
-        _write_snapshot_details(snapshot, output)
+        _write_snapshot_details(snapshot, next_event, output)
     write()
 
     fixtures = settings.fetch_fixture_data()
@@ -168,15 +170,35 @@ def run_analysis(
             plan, paid = free_transfers.plan_weekly_transfers(
                 snapshot, baseline, elements, next_event, fixtures
             )
-            explanation = free_transfer_advice.explain(plan, target_gw, names)
-            free_transfer_report.write_comparison(
-                output, plan, target_gw, names, explanation
-            )
-            if paid is not None:
-                hit_explanation = paid_transfer_advice.explain(paid, target_gw, names)
-                free_transfer_report.write_paid_comparison(
-                    output, paid, target_gw, names, hit_explanation
+            if use_live_account and plan.allowance.remaining is None:
+                write(free_transfer_report.TITLE, plan.allowance.note, "", sep="\n")
+            else:
+                explanation = (
+                    free_transfer_advice.explain(plan, target_gw, names)
+                    if use_live_account and plan.allowance.remaining
+                    else None
                 )
+                free_transfer_report.write_comparison(
+                    output, plan, target_gw, names, explanation
+                )
+            if paid is not None:
+                hit_explanation = (
+                    paid_transfer_advice.explain(paid, target_gw, names)
+                    if paid.options
+                    else None
+                )
+                free_transfer_report.write_paid_comparison(
+                    output, paid, names, hit_explanation
+                )
+        elif use_live_account:
+            explanation = live_commentary.Commentary(
+                failure=live_commentary.NO_DATA
+            ).render("The transfer comparison needs a projected starting XI.")
+            if free_transfers.free_allowance(snapshot, next_event).remaining == 0:
+                free_transfer_report.write_no_free_transfers(output, target_gw)
+            else:
+                write(free_transfer_report.TITLE, explanation, "", sep="\n")
+            write(free_transfer_report.PAID_TITLE, explanation, "", sep="\n")
         chips = chip_advice.assess_chips(
             snapshot,
             next_event,
@@ -187,7 +209,15 @@ def run_analysis(
             plan,
             paid,
         )
-        chip_report.write_chips(output, chips, names, chip_explanation.explain(chips))
+        chip_note = chip_explanation.explain(chips) if use_live_account else None
+        chip_report.write_chips(
+            output,
+            chips,
+            names,
+            chip_note,
+            squad_ids=snapshot.player_ids,
+            captain_id=baseline.captain_id if baseline else None,
+        )
 
         write(f"\n{'=' * 60}")
         write(f"TRANSFER MODE ({format_date.format_date_with_ordinal()})")
@@ -204,6 +234,9 @@ def run_analysis(
             snapshot, sorted_players, starters_by_rating[:num_replacements], elements
         )
         if checks:
+            sale_prices = {
+                pick.player_id: pick.selling_price for pick in snapshot.picks
+            }
             write(f"\n{'=' * 60}")
             write(f"REPLACEMENT SUGGESTIONS FOR {len(checks)} STARTERS")
             write(f"{'=' * 60}")
@@ -221,10 +254,12 @@ def run_analysis(
                 write(f"{'=' * 60}")
                 if candidates:
                     print_output.print_players(candidates, file=output)
-                    if snapshot.source == "public":
-                        print_output.print_replacement_impact(
-                            player, candidates, file=output
-                        )
+                    print_output.print_replacement_impact(
+                        player,
+                        candidates,
+                        selling_price=sale_prices[player["id"]],
+                        file=output,
+                    )
                 else:
                     write(f"Affordability: {note}")
     else:
@@ -253,13 +288,13 @@ def run_analysis(
             write(f"{'=' * 60}")
             print_output.print_players(wildcard_trimmed[position], file=output)
 
-    write(f"\n{'=' * 60}")
-    write("AI Response")
-    write(f"{'=' * 60}")
+    if not use_live_account:
+        write(f"\n{'=' * 60}")
+        write("AI Response")
+        write(f"{'=' * 60}")
 
     ai_response = ""
     ai_model_label = "not used"
-    use_live_account = snapshot is not None and snapshot.source == "live"
     # Keep the existing public AI summary when zero replacements were requested.
     explain_transfers = bool(checks) or num_replacements == 0
 
@@ -267,9 +302,7 @@ def run_analysis(
         if not use_live_account and (mode != "transfer" or explain_transfers):
             api_available, client = settings.ai_client()
             ai_model_label = get_ai_model_label(api_available)
-        if use_live_account:
-            ai_response = ""
-        elif mode == "transfer":
+        if mode == "transfer" and not use_live_account:
             if explain_transfers:
                 selection = ai_advisor.ai_fpl_helper(
                     process_transfers(checks),
@@ -284,7 +317,7 @@ def run_analysis(
                 )
             else:
                 ai_response = "No baseline XI replacement options to explain."
-        else:
+        elif mode == "wildcard":
             optimization = wildcard_optimizer.optimize_wildcard_squad(
                 wildcard_trimmed,
                 team_cost,
@@ -385,29 +418,30 @@ def _load_snapshot(source: str, team_id: Optional[str], gameweek: int) -> SquadS
     return settings.fetch_public_snapshot(int(entry_id), gameweek)
 
 
-def _write_snapshot_details(snapshot: SquadSnapshot, output: StringIO) -> None:
-    """Include report provenance and the bank used for affordability."""
+def _write_snapshot_details(
+    snapshot: SquadSnapshot, target_event: dict, output: StringIO
+) -> None:
+    """Write the live transfer summary or the public snapshot details."""
+    bank = f"£{snapshot.bank / 10:.1f}m" if snapshot.bank is not None else "Unknown"
     if snapshot.source == "live":
         print("Source: Live account (editable squad)", file=output)
-        print("Affordability: live bank and sale prices.", file=output)
-    else:
-        print("Source: Public Team ID (deadline picks)", file=output)
-        print(
-            "Hypothetical individual replacements only: deadline bank and current "
-            "market-price estimates. Free transfers and live affordability "
-            "are unknown.",
-            file=output,
-        )
+        print(f"Bank: {bank}", file=output)
+        remaining = free_transfers.free_allowance(snapshot, target_event).remaining
+        count = remaining if remaining is not None else "Unknown"
+        print(f"Free Transfers: {count}", file=output)
+        return
+
+    print("Source: Public Team ID (deadline picks)", file=output)
+    print(
+        "Hypothetical individual replacements only: deadline bank and current "
+        "market-price estimates. Free transfers and live affordability "
+        "are unknown.",
+        file=output,
+    )
     print(f"Snapshot retrieved: {format_sync_time(snapshot.fetched_at)}", file=output)
     gameweek = f"GW {snapshot.gameweek}" if snapshot.gameweek is not None else "Unknown"
     print(f"Snapshot gameweek: {gameweek}", file=output)
-    bank = f"£{snapshot.bank / 10:.1f}m" if snapshot.bank is not None else "Unknown"
     print(f"Bank: {bank}", file=output)
-    if snapshot.source == "live":
-        print(
-            "Individual replacement checks do not imply a free transfer.",
-            file=output,
-        )
 
 
 def _replacement_checks(
@@ -723,6 +757,8 @@ def parse_report_content(content):
             elif in_ai_section:
                 ai_response += line_stripped + "\n"
 
+        if in_current_team and table_data and headers:
+            current_team["tables"].append({"headers": headers, "rows": table_data})
         if current_team.get("tables"):
             sections.insert(0, current_team)
 

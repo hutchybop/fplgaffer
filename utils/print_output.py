@@ -59,23 +59,31 @@ def print_players(players: list, *, file: Optional[TextIO] = None) -> None:
 
 
 def print_replacement_impact(
-    player: dict, candidates: list, *, file: Optional[TextIO] = None
+    player: dict,
+    candidates: list,
+    *,
+    selling_price: Optional[int] = None,
+    file: Optional[TextIO] = None,
 ) -> None:
     """
     Print financial impact of replacements.
     Args:
         player: dict of player
         candidates: list of replacement player dicts
+        selling_price: live sale proceeds in tenths of £m, if available
     Returns: print of replacement players cost impact
     """
-    # Print financial impact
-    player_cost = player.get("now_cost(m)", "")
+    player_cost = (
+        selling_price
+        if selling_price is not None
+        else round(player["now_cost(m)"] * 10)
+    )
     for i, candidate in enumerate(candidates, 1):
-        cost_diff = candidate.get("now_cost(m)", "") - player_cost
+        cost_diff = round(candidate["now_cost(m)"] * 10) - player_cost
         if cost_diff > 0:
-            cost_str = f"£{cost_diff:.1f}m more"
+            cost_str = f"£{cost_diff / 10:.1f}m more"
         elif cost_diff < 0:
-            cost_str = f"£{abs(cost_diff):.1f}m less"
+            cost_str = f"£{abs(cost_diff) / 10:.1f}m less"
         else:
             cost_str = "Same price"
         print(

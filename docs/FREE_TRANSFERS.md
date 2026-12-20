@@ -1,12 +1,12 @@
 # Weekly transfer comparisons
 
 The report compares holding the current squad with up to three bundles per
-transfer count, from one to the confirmed remaining allowance. It scores
-**the target gameweek only** using the [lineup projection policy](LINEUP.md).
-`ep_next` is a next-gameweek input; form and points per game are fallbacks
-for that same gameweek. There are no later-week projections, captaincy bonuses
-or autosub points in the comparison. With no clear gain, holding preserves
-flexibility for a later deadline.
+transfer count, from one to the confirmed remaining allowance. The comparison
+uses **the target gameweek only**, scored with the
+[lineup projection policy](LINEUP.md), excluding captaincy bonuses and autosub
+points. The options and scores also feed chip advice. When no free transfers
+remain, the free card shows the zero allowance without a search for free
+bundles or an AI request. Paid and chip assessments can still run.
 
 ## Live allowance and legality
 
@@ -44,15 +44,18 @@ position. Each search depth keeps up to 32 high-scoring partial squads and 32
 cash-rich partial squads. Partial candidates can be over budget or club limits
 if another move can fix them. Only legal, affordable final squads are shown.
 The search is approximate and can miss the best bundle or a feasible size.
+Hold wins ties.
 
 `models.free_transfers.plan_free_transfers` returns the Hold score and scored
 bundles with same-position `(out_id, in_id)` pairs and the resulting bank.
 `FreeTransferPlan.gain()` is relative to Hold. Option IDs are local to the report;
-they are not FPL IDs. The optional free-transfer AI receives
-only report-local option IDs, public player names and projections. Account
-identifiers, sale prices, bank balances, credentials and provider errors stay
-out of the prompt. The application renders its own explanation for a validated
-AI selection; the table is independent of AI availability.
+they are not FPL IDs. Live free-transfer, paid-transfer, and chip commentary
+uses report-local IDs and planner facts. The AI selects which facts to
+highlight and can make a separate pick from eligible options. A rejected
+pick does not discard valid observations. If none are usable, the report
+shows the reason and a **Planner summary**. Account identifiers, sale prices,
+bank balances, credentials, and raw provider errors stay out of the AI
+exchange or report commentary.
 
 ## Paid transfers
 
@@ -72,16 +75,47 @@ live rate matching the published rule. `limited` still supports a free
 assessment, but is insufficient to confirm eligibility for paid moves.
 
 The estimated points already incurred are `max(0, made - limit) × rate`.
-They apply to every scenario and are shown separately. A paid option's gross
+They apply to every scenario and are excluded from the comparison. A paid option's gross
 gain is its projected XI score minus the best no-hit XI score. Its net gain
 deducts only `max(0, proposed moves - free moves remaining) × rate` from
 that gross gain. A hit must project a positive net gain to beat the no-hit
-plan; the margin is an estimate, and excludes future-week effects.
+plan for the period being scored.
 
-The paid prompt is separate and receives validated options with their
-computed scores and comparisons. Remaining bank, account identifiers, and
-already-incurred points are excluded. The comparison remains available with
-AI disabled or on an invalid response.
+The AI can recommend the best no-hit plan or the leading paid bundle if its
+projected net gain for this gameweek is positive. The numeric tables work
+without AI.
+
+## Historical replay
+
+The retired four-week preview was evaluated using
+[pinned Randdalf/fplcache captures](https://github.com/Randdalf/fplcache/tree/333253c6fee1506d32ebccf7160cffd2b6dc4271/cache/2026)
+verified against official deadline times and official `/api/event/{gw}/live/`
+points for finished, checked gameweeks. Since dated FPL fixture API captures
+were unavailable, the replay uses one fixture per club per round from the
+[published preseason schedule](https://www.premierleague.com/en/news/4675508/premierleague-fixture-schedulereleased-for-season-202).
+That matches the fixture counts in all included rounds; the replay does not
+test real-world blank or double decisions.
+
+The sample covers **33 paired scenarios** across **11 overlapping four-week
+windows** starting in 2026/27 GW2–12, with results through GW15. GW1's unlimited
+window is excluded. Historical live account snapshots were unavailable, so
+each start week has three feasible squads sampled from deadline ownership and
+prices, with allowances of 0, 1 and 2. Each policy sees the same squad, budget,
+sale prices (assumed equal to market prices), and allowance. It makes a single
+decision in the first week. For each of the four weeks, both policies use that
+week's pre-deadline lineup inputs to pick the XI and official results to score
+it. Hit success requires a positive actual four-week gain after the charge
+against that policy's own best projected no-hit alternative.
+
+| Policy | Mean actual no-hit gain vs Hold | Mean actual net gain vs Hold including hits | Hits that paid off |
+|---|---:|---:|---:|
+| One-week | −1.97 | −6.33 | 7/28 (25%) |
+| Four-week with two forecasts | −1.61 | −10.21 | 8/32 (25%) |
+
+The horizon policy finished ahead in 5 scenarios, tied in 9, and fell behind
+in 19, averaging **3.88 fewer net points per scenario**. Its free-only gain
+improved by 0.36 points per scenario, but the paired sample is small and the
+windows overlap. The replay did not support switching to four-week ordering.
 
 ## Deferred deployment verification
 
@@ -99,16 +133,16 @@ deadline and privately check a starter's sale price and the current bank.
 Select **Live account → Run Analysis** in FPLGaffer. In an ordinary transfer
 window, expect the allowance to match FPL, the outgoing names to all be in the
 displayed Starting XI, and each bank left to equal the starting bank plus
-sale proceeds minus purchases. With zero free transfers, expect only Hold in
-the free comparison.
+sale proceeds minus purchases. With zero free transfers, expect a short
+zero-allowance message in place of the free comparison.
 With an already active/pending transfer chip or an unlimited window, expect an
 explicit status and no ordinary transfer bundles. No FPL changes are needed.
 In an ordinary window with paid options, compare the paid row's XI projection
 against the stated best no-hit projection. Expect the difference to equal the
 gross gain and subtract only four points per proposed move above the remaining
-allowance. If FPL already shows a points hit this week, compare it with the
-separate incurred figure. Where feasible, repeat against the same snapshot with
-`ZEN_API_KEY` omitted; expect identical numbers and no AI hit assessment.
+allowance. Where feasible, repeat against the same snapshot with
+`ZEN_API_KEY` omitted; expect identical numbers, an AI-disabled reason, and
+planner summaries.
 Then run **Public Team ID** and reopen an older report from history. Expect
 hypothetical individual replacements only in public mode and the older report
 to remain readable.

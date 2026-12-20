@@ -3,21 +3,121 @@
 from io import StringIO
 from typing import Optional, Tuple
 
-from models.chip_advice import CHIP_NAMES, PLAY_MARGIN, ChipAssessment
+from ai.live_commentary import Commentary
+from models.chip_advice import CHIP_NAMES, PLAY_MARGIN, ChipAssessment, ChipScenario
+from utils.report_sections import extract_section
 
 TITLE = "Chip advice"
 CAPTION = "Chip status and opportunity scores"
+HEADERS = ("Chip", "Status", "Expires", "Score (pts)", "Decision", "Why")
+NOTE_HEADINGS = (
+    "Recommendation",
+    "What using it means",
+    "Comparisons",
+    "AI Commentary",
+)
+FREE_HIT_WARNING = "Playing Free Hit in GW 19 blocks the new Free Hit in GW 20."
+
+
+def _write_play_details(
+    output: StringIO,
+    chip: str,
+    scenario: ChipScenario,
+    names: dict,
+    squad_ids: tuple,
+    captain_id: Optional[int],
+) -> None:
+    print("What using it means", file=output)
+    if chip == "bboost":
+        print("All four bench players can score for your team.", file=output)
+        if scenario.inputs:
+            print(scenario.inputs, file=output)
+    elif chip == "3xc":
+        captain = names.get(captain_id)
+        print(
+            f"{captain or 'Your captain'} gets triple captain points.",
+            file=output,
+        )
+    else:
+        if chip == "freehit":
+            print(
+                "Suggested temporary squad: your original squad and bank "
+                "return next week.",
+                file=output,
+            )
+        else:
+            print("Suggested permanent squad rebuild:", file=output)
+        outgoing = set(squad_ids) - set(scenario.squad)
+        incoming = set(scenario.squad) - set(squad_ids)
+        for label, players in (("Out", outgoing), ("In", incoming)):
+            players_text = ", ".join(sorted(names[player] for player in players))
+            print(f"{label}: {players_text or 'None'}", file=output)
+        if chip == "freehit" and scenario.weeks == (19,):
+            print(FREE_HIT_WARNING, file=output)
 
 
 def write_chips(
     output: StringIO,
     assessments: Tuple[ChipAssessment, ...],
     names: dict,
-    explanation: Optional[str],
+    explanation: Optional[Commentary],
+    *,
+    squad_ids: tuple = (),
+    captain_id: Optional[int] = None,
 ) -> None:
     """Store the deterministic inputs and scores independently of optional AI."""
     print(TITLE, file=output)
-    if any(a.scenario is not None for a in assessments):
+    ordered = assessments
+    if explanation is not None:
+        ordered = tuple(sorted(assessments, key=lambda a: a.decision != "Play"))
+        play = next((a for a in ordered if a.decision == "Play"), None)
+        rows = []
+        shown_facts = []
+        for assessment in ordered:
+            entry = assessment.availability
+            name = CHIP_NAMES[entry.chip]
+            scenario = assessment.scenario
+            if entry.status not in {"Available", "Active"}:
+                shown_facts.append(entry.chip)
+                continue
+            expiry = f" · expires GW {entry.expiry}" if entry.expiry else ""
+            if not scenario:
+                decision = (
+                    "Already active or pending"
+                    if entry.status == "Active"
+                    else f"Can’t assess — {assessment.rationale}"
+                )
+                rows.append(f"{name}: {decision}{expiry}")
+                shown_facts.append(entry.chip)
+                continue
+            weeks = (
+                f"GW {scenario.weeks[0]}–{scenario.weeks[-1]}"
+                if len(scenario.weeks) > 1
+                else f"GW {scenario.weeks[0]}"
+            )
+            rows.append(
+                f"{name}: {assessment.decision} · {scenario.score:+.2f} extra pts "
+                f"({weeks}){expiry}"
+            )
+        print("Recommendation", file=output)
+        if not rows:
+            print("No chip is confirmed available to play.", file=output)
+        elif play is None:
+            print("No chip recommended.", file=output)
+        for row in rows:
+            print(row, file=output)
+        if play is not None and play.scenario is not None:
+            _write_play_details(
+                output,
+                play.availability.chip,
+                play.scenario,
+                names,
+                squad_ids,
+                captain_id,
+            )
+        if any(a.scenario is not None for a in ordered):
+            print("Comparisons", file=output)
+    elif any(a.scenario is not None for a in assessments):
         print(
             "Score: projected incremental points over the stated horizon. "
             "Positive favors using the chip. Play margins: Bench Boost "
@@ -32,7 +132,7 @@ def write_chips(
             sep="\n",
             file=output,
         )
-    for assessment in assessments:
+    for assessment in ordered:
         availability = assessment.availability
         scenario = assessment.scenario
         if scenario is None:
@@ -44,21 +144,27 @@ def write_chips(
                 scenario.weeks, scenario.without_chip, scenario.with_chip
             )
         )
-        print(
-            f"{name} vs {scenario.comparison}: {weekly}. "
-            f"Points charges avoided: {scenario.points_savings}. {scenario.inputs}",
-            file=output,
-        )
-        if scenario.squad:
+        detail = f"{name} vs {scenario.comparison}: {weekly}."
+        if explanation is None:
+            detail += (
+                f" Points charges avoided: {scenario.points_savings}. {scenario.inputs}"
+            )
+        elif scenario.points_savings:
+            detail += f" Avoids {scenario.points_savings} pts in transfer charges."
+        print(detail, file=output)
+        if scenario.squad and (explanation is None or assessment.decision != "Play"):
             squad = ", ".join(" ".join(names[pid].split()) for pid in scenario.squad)
             print(f"{name} scenario squad: {squad}.", file=output)
-        if availability.chip == "freehit" and scenario.weeks == (19,):
-            print(
-                "Playing Free Hit in GW 19 blocks the new Free Hit in GW 20.",
-                file=output,
-            )
-    if explanation:
-        print(explanation, file=output)
+        if (
+            (explanation is None or assessment.decision != "Play")
+            and availability.chip == "freehit"
+            and scenario.weeks == (19,)
+        ):
+            print(FREE_HIT_WARNING, file=output)
+    if explanation is not None:
+        ai_notes = explanation.notes(shown_facts=shown_facts)
+        if ai_notes:
+            print("AI Commentary", *ai_notes, sep="\n", file=output)
     print(CAPTION, file=output)
     for assessment in assessments:
         entry = assessment.availability
@@ -69,7 +175,11 @@ def write_chips(
             f"GW {entry.expiry}" if entry.expiry else "—",
             f"{scenario.score:+.2f}" if scenario else "—",
             assessment.decision or "—",
-            f"{entry.note} {assessment.rationale}".strip(),
+            (
+                entry.note
+                if explanation is not None
+                else f"{entry.note} {assessment.rationale}".strip()
+            ),
             sep="\t",
             file=output,
         )
@@ -78,13 +188,7 @@ def write_chips(
 
 def extract_chips(content: str) -> Tuple[Optional[dict], str]:
     """Read the optional chip block; older reports have no chip section."""
-    if not content.startswith(f"{TITLE}\n"):
-        return None, content
-    block, _, rest = content.partition("\n\n")
-    notes, _, rows = block.partition(f"\n{CAPTION}\n")
-    table = {
-        "caption": CAPTION,
-        "headers": ("Chip", "Status", "Expires", "Score (pts)", "Decision", "Why"),
-        "rows": [line.split("\t") for line in rows.splitlines()],
-    }
-    return {"title": TITLE, "notes": notes.splitlines()[1:], "tables": [table]}, rest
+    section, rest = extract_section(content, TITLE, {CAPTION: HEADERS})
+    if section is not None:
+        section["note_headings"] = NOTE_HEADINGS
+    return section, rest
