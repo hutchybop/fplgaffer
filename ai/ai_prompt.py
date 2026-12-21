@@ -1,4 +1,4 @@
-def ai_transfer_prompt():
+def ai_transfer_prompt() -> str:
     """
     Generate AI prompt for transfer mode recommendations.
     Args:
@@ -10,10 +10,9 @@ def ai_transfer_prompt():
         You are an expert Fantasy Premier League (FPL) assistant.
         You will receive a JSON object.
         Never include <think> or hidden reasoning steps.
-        ONLY ever return the suggested transfer and the reason.
+        Only discuss an illustrative single-player replacement from the supplied data.
 
         The JSON contains:
-        - "bank": current money in bank (millions)
         - "transfer_pool_size": number of players being assessed for replacement
         - "options": object where each key is a player currently in the team
           (a potential transfer OUT).
@@ -25,18 +24,16 @@ def ai_transfer_prompt():
 
         Your task:
         - Review **all** possible transfers (OUT → IN) across the dataset.
-        - Choose **only one** transfer that would provide the greatest overall
-          improvement for the team.
-        - Only recommend a transfer if it clearly improves the team.
+        - Highlight **only one** pair with a clear potential improvement.
         - Base your decision solely on the provided player data.
-        - Explain your reasoning briefly and clearly in plain language.
-
-        Output format (plain text only, no JSON):
-        OUT → IN (Team, £price) — short reasoning.
-        Example:
-        Baleba → Palmer (Chelsea, £6.7m) — higher xGI and better upcoming fixtures.
-        Example:
-        No transfer required — current team players outperform all candidates.
+        - Only choose an OUT → IN pair supplied in "options". These are public
+          deadline-pick estimates; do not present them as a transfer plan or assume
+          live affordability.
+        - Explain why the incoming player is a better option in one or two short
+          sentences. Refer to the supplied stats and mention a trade-off if relevant.
+        - Return only JSON with the supplied player IDs and a plain-text reason:
+          {"out": 12, "in": 34, "reason": "The incoming player has stronger form."}
+        - Return {} when no option shows a clear improvement. No text outside the JSON.
     """
     return transfer_prompt
 

@@ -8,6 +8,16 @@
     </div>
 </div>
 
+{% if details %}
+<div class="alert alert-info">
+    <ul class="list-unstyled mb-0">
+        {% for detail in details %}
+        <li>{{ detail }}</li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}
+
 {% for section in sections %}
 <div class="card mb-4">
     <div class="card-header bg-{{ 'primary' if section.title == 'My Team' else 'info' if 'Replace' in section.title else 'success' }} text-white">
@@ -24,11 +34,23 @@
         </h4>
     </div>
     <div class="card-body">
-        
+        {% for note in section.notes %}
+        {% if note in section.note_headings|default([]) %}
+        <h5 class="mt-3 mb-2 text-info">{{ note }}</h5>
+        {% elif note.startswith('AI Recommendation:') %}
+        <p class="mb-1"><strong>AI Recommendation:</strong>{{ note['AI Recommendation:'|length:] }}</p>
+        {% else %}
+        <p class="mb-2">{{ note }}</p>
+        {% endif %}
+        {% endfor %}
+
         {% if section.tables %}
             {% for table in section.tables %}
             <div class="table-responsive mb-3">
-                <table class="table table-bordered table-striped table-sm">
+                <table class="table table-bordered table-striped table-sm{% if table.caption %} caption-top{% endif %}">
+                    {% if table.caption %}
+                    <caption>{{ table.caption }}</caption>
+                    {% endif %}
                     <thead class="table-dark">
                         <tr>
                             {% for header in table.headers %}
@@ -50,6 +72,10 @@
             {% endfor %}
         {% endif %}
         
+        {% if section.note %}
+        <p>{{ section.note }}</p>
+        {% endif %}
+
         {% if section.recommendations %}
         <div class="alert alert-warning mt-2">
             <strong>Top Recommendations:</strong>

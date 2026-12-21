@@ -1,13 +1,18 @@
 from collections import Counter
+from typing import Optional, Tuple
+
+from models.lineup import MIN_STARTERS, SQUAD_COUNTS
 
 try:
     from pulp import (
         LpBinary,
         LpMaximize,
         LpProblem,
+        LpSolutionOptimal,
         LpStatus,
         LpVariable,
         PULP_CBC_CMD,
+        PulpSolverError,
         lpSum,
     )
 
@@ -33,7 +38,9 @@ def _objective_score(player):
     return rating + (1.2 * ep_next) + (0.8 * form) + (0.3 * points_per_game)
 
 
-def _solve_wildcard(players, budget_limit, min_spend):
+def _solve_wildcard(
+    players: list, budget_limit: float, min_spend: float, weeks: tuple = ()
+) -> Optional[dict]:
     """Solve a single wildcard optimization run with a spend floor."""
     if not players:
         return None
@@ -48,11 +55,27 @@ def _solve_wildcard(players, budget_limit, min_spend):
         for p in players
     }
 
-    problem += lpSum(x[p["id"]] * p["objective_score"] for p in players)
+    if weeks:
+        # Optimize a fresh legal XI each week from the same 15-player squad.
+        starting_points = []
+        for week, scores in enumerate(weeks):
+            starters = {pid: LpVariable(f"xi_{week}_{pid}", cat=LpBinary) for pid in x}
+            problem += lpSum(starters.values()) == 11
+            for pid in x:
+                problem += starters[pid] <= x[pid]
+            for pos, minimum in {"GKP": 1, **MIN_STARTERS}.items():
+                count = lpSum(starters[p["id"]] for p in players if p["pos"] == pos)
+                problem += count >= minimum
+                if pos == "GKP":
+                    problem += count == 1
+            starting_points.extend(starters[pid] * scores[pid] for pid in x)
+        problem += lpSum(starting_points)
+    else:
+        problem += lpSum(x[p["id"]] * p["objective_score"] for p in players)
 
     problem += lpSum(x[p["id"]] for p in players) == 15
 
-    for pos, expected_count in {"GKP": 2, "DEF": 5, "MID": 5, "FWD": 3}.items():
+    for pos, expected_count in SQUAD_COUNTS.items():
         problem += (
             lpSum(x[p["id"]] for p in players if p.get("pos") == pos) == expected_count
         )
@@ -69,14 +92,15 @@ def _solve_wildcard(players, budget_limit, min_spend):
             lpSum(x[p["id"]] * p["cost_units"] for p in players) >= min_spend_units
         )
 
-    status_code = problem.solve(PULP_CBC_CMD(msg=False))
+    solver = PULP_CBC_CMD(msg=False, timeLimit=4) if weeks else PULP_CBC_CMD(msg=False)
+    status_code = problem.solve(solver)
     status = LpStatus.get(status_code, "Unknown")
-    if status != "Optimal":
+    if status != "Optimal" or (weeks and problem.sol_status != LpSolutionOptimal):
         return None
 
     selected = [p for p in players if x[p["id"]].value() == 1]
     total_cost = round(sum(p["cost_units"] for p in selected) / 10.0, 1)
-    total_objective = round(sum(p["objective_score"] for p in selected), 2)
+    total_objective = round(sum(p.get("objective_score", 0) for p in selected), 2)
 
     return {
         "squad": selected,
@@ -85,6 +109,19 @@ def _solve_wildcard(players, budget_limit, min_spend):
         "objective_score": total_objective,
         "min_spend_used": round(min_spend_units / 10.0, 1),
     }
+
+
+def optimize_chip_squad(
+    players: list, budget_units: int, week_scores: tuple
+) -> Optional[Tuple[int, ...]]:
+    """Solve for affordable squad IDs without the manual mode's spend floor."""
+    if not HAS_PULP or len(players) < 15:
+        return None
+    try:
+        result = _solve_wildcard(players, budget_units / 10, 0, week_scores)
+    except PulpSolverError:
+        return None
+    return tuple(p["id"] for p in result["squad"]) if result else None
 
 
 def _exclusion_reason(player, selected, selected_team_counts):

@@ -13,6 +13,10 @@ test_runs/
 .env_server
 .env.*.local
 reports/
+# Keep old SQLite credentials out of Docker images after switching to Atlas.
+account-data/
+design/.auth_flow.json
+design/.auth_tokens.json
 __pycache__/
 *.pyc
 *.pyo

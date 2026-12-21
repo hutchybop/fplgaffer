@@ -3,33 +3,47 @@
 {% block content %}
 <div class="row">
     <div class="col-md-6">
+        {% include "account_card.html" %}
         <div class="card mb-4">
             <div class="card-header bg-primary text-white">
                 <h4 class="mb-0">🚀 Run New Analysis</h4>
             </div>
             <div class="card-body">
+                {% if live_error %}
+                    <div class="alert alert-warning" role="alert">{{ live_error }}</div>
+                {% endif %}
                 <form action="{{ url_for('analyze') }}" method="POST">
                     <div class="mb-3">
-                        <label class="form-label">Mode</label>
-                        <select name="mode" class="form-select" id="modeSelect" onchange="toggleReplacements()">
+                        <label class="form-label" for="modeSelect">Mode</label>
+                        <select name="mode" class="form-select" id="modeSelect" onchange="updateAnalysisFields()">
                             <option value="transfer">Transfer Mode (Weekly)</option>
                             <option value="wildcard">Wildcard Mode (Long Term)</option>
                         </select>
                     </div>
                     <div class="mb-3" id="replacementsField">
-                        <label class="form-label">Number of players to show replacements for (0-15)</label>
-                        <input type="number" name="num_replacements" class="form-control" value="4" min="0" max="15">
+                        <label class="form-label" for="replacementCount">Number of recommended starters to show replacements for (0–11)</label>
+                        <input type="number" name="num_replacements" id="replacementCount" class="form-control" value="{{ [num_replacements, 11]|min }}" min="0" max="11">
                     </div>
-                    <div class="mb-3" id="teamCostField" style="display: none;">
-                        <label class="form-label">Total Team Value (0-100)</label>
-                        <input type="number" name="team_cost" class="form-control" value="100" min="0" max="100">
+                    <div class="mb-3" id="teamCostField" hidden>
+                        <label class="form-label" for="teamCost">Manual Wildcard budget (£m)</label>
+                        <input type="number" name="team_cost" id="teamCost" class="form-control" value="100" min="0" max="100" step="0.1">
+                        <div class="form-text">No FPL account or Team ID required.</div>
                     </div>
-                    <div class="mb-3">
-                        <label class="form-label">Team ID (Optional)</label>
-                        <input type="text" name="team_id" class="form-control" placeholder="Leave empty to use .env">
+                    <div class="mb-3" id="sourceField">
+                        <label class="form-label" for="sourceSelect">Squad source</label>
+                        <select name="source" id="sourceSelect" class="form-select" onchange="updateAnalysisFields()">
+                            <option value="live" {% if not account.live_available %}disabled{% elif not live_error %}selected{% endif %}>Live account</option>
+                            <option value="public" {% if live_error or not account.live_available %}selected{% endif %}>Public Team ID</option>
+                        </select>
+                        <div class="form-text" id="liveSourceHint" {% if live_error or not account.live_available %}hidden{% endif %}>Uses the editable squad, live finances and verified chip status. Advice only.</div>
                     </div>
-                    <button type="submit" class="btn btn-primary btn-lg w-100">
-                        Run Analysis
+                    <div class="mb-3" id="entryField" {% if account.live_available and not live_error %}hidden{% endif %}>
+                        <label class="form-label" for="teamId">Public Team ID</label>
+                        <input type="text" name="team_id" id="teamId" class="form-control" inputmode="numeric" maxlength="16" value="{{ team_id }}" placeholder="Leave empty to use configured ID">
+                        <div class="form-text">Uses deadline picks, the deadline bank, and market-price estimates. Chip availability is unknown.</div>
+                    </div>
+                    <button type="submit" id="analysisSubmit" class="btn btn-primary btn-lg w-100">
+                        {{ "Run with public snapshot" if live_error else "Run Analysis" }}
                     </button>
                 </form>
             </div>
@@ -77,18 +91,18 @@
 </div>
 
 <script>
-function toggleReplacements() {
-    var mode = document.getElementById('modeSelect').value;
-    var replacementsField = document.getElementById('replacementsField');
-    var teamCostField = document.getElementById('teamCostField');
-    if (mode === 'wildcard') {
-        replacementsField.style.display = 'none';
-        teamCostField.style.display = 'block';
-    } else {
-        replacementsField.style.display = 'block';
-        teamCostField.style.display = 'none';
-    }
+function updateAnalysisFields() {
+    const wildcard = document.getElementById('modeSelect').value === 'wildcard';
+    const live = document.getElementById('sourceSelect').value === 'live';
+    document.getElementById('replacementsField').hidden = wildcard;
+    document.getElementById('teamCostField').hidden = !wildcard;
+    document.getElementById('sourceField').hidden = wildcard;
+    document.getElementById('entryField').hidden = wildcard || live;
+    document.getElementById('liveSourceHint').hidden = !live;
+    document.getElementById('analysisSubmit').textContent =
+        {{ (live_error is not none) | tojson }} && !wildcard && !live
+            ? 'Run with public snapshot' : 'Run Analysis';
 }
-toggleReplacements();
+updateAnalysisFields();
 </script>
 {% endblock %}
