@@ -195,7 +195,8 @@ history. Optional AI commentary uses validated option IDs and football
 projections without sending credentials, entry IDs or account finances.
 Choose **Public Team ID** for deadline picks and hypothetical individual
 replacements, with an explicit ID or the configured `FPL_TEAM_ID`. Public
-reports show unknown chip availability and leave out chip scores.
+reports show the snapshot details, your team, the requested replacement
+options and the AI recommendation when available.
 If live access fails, the app offers **Run with public snapshot**. Manual
 Wildcard requires only a budget.
 

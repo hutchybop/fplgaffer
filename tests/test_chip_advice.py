@@ -466,10 +466,8 @@ def test_connected_weekly_refresh_fallback_history_and_reconnect(
     _, fallback = report("live")
     assert "Reconnect needed" in fallback and "Run with public snapshot" in fallback
     _, public = report("public")
-    assert (
-        "Public Team ID (deadline picks)" in public
-        and "Public deadline picks only." in public
-    )
+    assert "Public Team ID (deadline picks)" in public
+    assert "Chip advice" not in public
     assert "scenario squad" not in public
     old = tmp_path / "reports" / "GW_8_report.txt"
     old.write_text("Old archived report", encoding="utf-8")

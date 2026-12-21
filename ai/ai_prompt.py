@@ -1,4 +1,4 @@
-def ai_transfer_prompt():
+def ai_transfer_prompt() -> str:
     """
     Generate AI prompt for transfer mode recommendations.
     Args:
@@ -29,8 +29,11 @@ def ai_transfer_prompt():
         - Only choose an OUT → IN pair supplied in "options". These are public
           deadline-pick estimates; do not present them as a transfer plan or assume
           live affordability.
-        - Return only JSON with the supplied player IDs: {"out": 12, "in": 34}.
-        - Return {} when no option shows a clear improvement. Do not include prose.
+        - Explain why the incoming player is a better option in one or two short
+          sentences. Refer to the supplied stats and mention a trade-off if relevant.
+        - Return only JSON with the supplied player IDs and a plain-text reason:
+          {"out": 12, "in": 34, "reason": "The incoming player has stronger form."}
+        - Return {} when no option shows a clear improvement. No text outside the JSON.
     """
     return transfer_prompt
 

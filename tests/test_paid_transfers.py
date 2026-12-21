@@ -345,7 +345,7 @@ def test_live_report_preserves_commentary_and_numbers_across_ai_outcomes(
         data={"source": "public", "team_id": PUBLIC_ENTRY},
         follow_redirects=True,
     ).get_data(as_text=True)
-    assert "Hypothetical individual replacements only" in public
+    assert "Public Team ID (deadline picks)" in public
     assert "Paid transfer assessment" not in public
     assert "AI commentary unavailable:" not in public
     assert "<summary>Compare options</summary>" not in public

@@ -205,18 +205,9 @@ def test_explicit_and_configured_public_entries_are_request_local(
     other = run_report(client, source="public", team_id=OTHER_ENTRY, num_replacements=0)
     configured = run_report(client, source="public", num_replacements=15)
     assert "Fixture P16" in other and "Fixture P01" not in other
-    assert "Bank: £0.0m" in other
+    assert "Replace:" not in other
     assert "Fixture P01" in configured and "Fixture P16" not in configured
-    assert "Bank: £1.1m" in configured
     assert "Fixture P17" in configured
-    assert "Public Team ID (deadline picks)" in configured
-    assert "market-price estimates" in configured
-    assert "Hypothetical individual replacements only" in configured
-    assert "Public picks cannot confirm free transfers or sale prices." in configured
-    assert "FT-1-" not in configured
-    assert "Snapshot gameweek: GW 8" in configured
-    assert "Target gameweek: GW 9" in configured
-    assert "<caption>Bench</caption>" in configured
     assert [
         call.args[1]
         for call in upstream.call_args_list
@@ -268,7 +259,7 @@ def test_missing_bank_does_not_assume_zero(analysis: tuple, source: str) -> None
         else fake_upstream(method, address, **kw)
     )
     report = run_report(client, source=source)
-    assert "Bank: Unknown" in report
+    assert ("Bank: Unknown" in report) == (source == "live")
     assert "Bank unavailable; affordability not checked." in report
     snapshot = SquadSnapshot.from_fpl(data, source, LIVE_ENTRY, SYNCED)
     assert snapshot.transfers.limit is None and snapshot.transfers.made is None
@@ -356,18 +347,49 @@ def test_manual_wildcard_without_entry_or_account(
     assert client.get("/results").headers["Location"] == "/report/Wildcard_report.txt"
 
 
-def test_lineup_with_ai_disabled_and_history(
+def test_public_report_with_ai_disabled_and_history(
     analysis: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client, _, ai, _ = analysis
     monkeypatch.setattr(web.settings, "ai_client", lambda: (False, None))
-    html = run_report(client, source="public")
-    for caption, count in (("Starting XI", 11), ("Bench", 4)):
-        table = html.split(f"<caption>{caption}</caption>", 1)[1].split("</table>")[0]
-        assert table.split("<tbody>")[1].count("<tr>") == count
-    assert "<td>Captain</td>" in html and "<td>Vice-captain</td>" in html
-    assert "Public Team ID (deadline picks)" in html and "GW 9 · XI projection" in html
+    html = run_report(client, source="public", num_replacements=2)
+    details = html.split('<div class="alert alert-info">', 1)[1].split("</div>", 1)[0]
+    target, source, timestamp = re.findall(r"<li>(.*?)</li>", details)
+    assert target == "Target gameweek: GW 9"
+    assert source == "Source: Public Team ID (deadline picks)"
+    assert re.fullmatch(
+        r"Snapshot retrieved: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", timestamp
+    )
+    cards = re.findall(r'<h4 class="mb-0">\s*(.*?)\s*</h4>', html)
+    assert len(cards) == 4
+    assert "My Team" in cards[0]
+    assert all("Replace:" in card for card in cards[1:3])
+    assert "AI Recommendations" in cards[3]
     assert "AI Model: disabled (no API key)" in html
+    assert "AI features disabled" in html
+
+    report = tmp_path / "reports" / "GW_9_report.txt"
+    header, _, body = report.read_text().partition("\n\n")
+    assert header.splitlines()[1:] == [target, source, timestamp]
+    retired_cards = (
+        "Lineup recommendation",
+        "Free transfer comparison",
+        "Paid transfer assessment",
+        "Chip advice",
+    )
+    assert all(title not in body for title in retired_cards)
+    archived = tmp_path / "reports" / "GW_9_report_2.txt"
+    archived.write_text(
+        header
+        + "\nSnapshot gameweek: GW 8\nBank: £1.1m\n\n"
+        + "".join(f"{title}\nRetired content\n\n" for title in retired_cards)
+        + body
+    )
+    archived_html = client.get(f"/report/{archived.name}").text
+    assert details in archived_html
+    assert re.findall(r'<h4 class="mb-0">\s*(.*?)\s*</h4>', archived_html) == cards
+    assert "Retired content" not in archived_html
+
     file = tmp_path / "reports" / "GW_8_report.txt"
     file.write_text(
         "TRANSFER MODE\nFPL TEAM ASSESSMENT\n"
@@ -378,16 +400,49 @@ def test_lineup_with_ai_disabled_and_history(
     assert ai.call_args.args[2:] == (None, False)
 
 
-def test_only_displayed_starters_are_in_public_transfer_payload(
+def test_only_projected_starters_are_in_public_transfer_payload(
     analysis: tuple,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, _, ai, _ = analysis
+    monkeypatch.setattr(web.constants, "AI_MODEL", "test-model")
+    reason = "The incoming player is projected for +1.5 points and has stronger form."
+
+    def select_first_candidate(payload: str, *_: Any) -> str:
+        for option in json.loads(payload)["options"].values():
+            if option["candidates"]:
+                return json.dumps(
+                    {
+                        "out": option["current"]["id"],
+                        "in": option["candidates"][0]["id"],
+                        "reason": reason,
+                    }
+                )
+        pytest.fail("No assessed replacement candidates")
+
+    ai.side_effect = select_first_candidate
     html = run_report(client, source="public", num_replacements=15)
-    starting_xi = html.split("<caption>Starting XI</caption>")[1].split("</table>")[0]
-    baseline_names = set(re.findall(r"Fixture P\d+", starting_xi))
+    baseline = web.lineup.recommend_lineup(
+        tuple(range(1, 16)), BOOTSTRAP["elements"], BOOTSTRAP["events"][1], []
+    )
+    baseline_names = {f"Fixture P{player_id:02}" for player_id in baseline.starter_ids}
     payload = json.loads(ai.call_args.args[0])
     assert len(baseline_names) == 11
     assert set(payload["options"]) == baseline_names
+    assert set(re.findall(r"Replace: (Fixture P\d+)", html)) == baseline_names
+    pair = json.loads(select_first_candidate(ai.call_args.args[0]))
+    recommendation = (
+        f"AI Recommendation: Fixture P{pair['out']:02} → Fixture P{pair['in']:02}"
+    )
+    expected = f"AI Model: test-model\n{recommendation}\nReason: {reason}"
+    assert expected in html.split("AI Recommendations", 1)[1]
+    assert expected in client.get("/report/GW_9_report.txt").text
+
+    ai.side_effect = None
+    ai.return_value = json.dumps({**pair, "in": 9999})
+    html = run_report(client, source="public")
+    assert "No validated AI pick for the hypothetical replacements." in html
+    assert reason not in html
     assert all(
         p["id"] not in range(1, 16)
         for option in payload["options"].values()
@@ -405,8 +460,8 @@ def test_invalid_player_data_disables_lineup_and_replacements(analysis: tuple) -
         else fake_upstream(method, url, **kw)
     )
     html = run_report(client, source="public", num_replacements=11)
-    assert "Lineup unavailable: The squad could not be matched" in html
-    assert "Starting XI" not in html and "Replace:" not in html
+    assert "No replacement options to explain. The squad could not be matched" in html
+    assert "Lineup recommendation" not in html and "Replace:" not in html
     ai.assert_not_called()
 
 

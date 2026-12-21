@@ -56,6 +56,7 @@ configured_secret = os.getenv("SECRET_KEY", "").strip()
 app.secret_key = configured_secret or "fpl-gaffer-secret-key"
 init_account(app, configured_secret)
 NAV_DEADLINE_CACHE_TTL = 300
+PUBLIC_REPORT_SOURCE = "Source: Public Team ID (deadline picks)"
 _nav_deadline_cache = {
     "timestamp": 0,
     "data": {"nav_next_gw": None, "nav_deadline": None},
@@ -159,65 +160,65 @@ def run_analysis(
             )
         except lineup.LineupUnavailable as error:
             unavailable_reason = str(error)
-        lineup_report.write_lineup(output, baseline, unavailable_reason)
         elements = bootstrap_data["elements"]
-        names = {
-            player["id"]: player.get("web_name") or f"Player {player['id']}"
-            for player in elements
-        }
-        plan = paid = None
-        if baseline:
-            plan, paid = free_transfers.plan_weekly_transfers(
-                snapshot, baseline, elements, next_event, fixtures
+        if use_live_account:
+            lineup_report.write_lineup(output, baseline, unavailable_reason)
+            names = {
+                player["id"]: player.get("web_name") or f"Player {player['id']}"
+                for player in elements
+            }
+            plan = paid = None
+            if baseline:
+                plan, paid = free_transfers.plan_weekly_transfers(
+                    snapshot, baseline, elements, next_event, fixtures
+                )
+                if plan.allowance.remaining is None:
+                    write(free_transfer_report.TITLE, plan.allowance.note, "", sep="\n")
+                else:
+                    explanation = (
+                        free_transfer_advice.explain(plan, target_gw, names)
+                        if plan.allowance.remaining
+                        else None
+                    )
+                    free_transfer_report.write_comparison(
+                        output, plan, target_gw, names, explanation
+                    )
+                if paid is not None:
+                    hit_explanation = (
+                        paid_transfer_advice.explain(paid, target_gw, names)
+                        if paid.options
+                        else None
+                    )
+                    free_transfer_report.write_paid_comparison(
+                        output, paid, names, hit_explanation
+                    )
+            else:
+                explanation = live_commentary.Commentary(
+                    failure=live_commentary.NO_DATA
+                ).render("The transfer comparison needs a projected starting XI.")
+                if free_transfers.free_allowance(snapshot, next_event).remaining == 0:
+                    free_transfer_report.write_no_free_transfers(output, target_gw)
+                else:
+                    write(free_transfer_report.TITLE, explanation, "", sep="\n")
+                write(free_transfer_report.PAID_TITLE, explanation, "", sep="\n")
+            chips = chip_advice.assess_chips(
+                snapshot,
+                next_event,
+                bootstrap_data["events"],
+                elements,
+                tuple(fixtures),
+                baseline,
+                plan,
+                paid,
             )
-            if use_live_account and plan.allowance.remaining is None:
-                write(free_transfer_report.TITLE, plan.allowance.note, "", sep="\n")
-            else:
-                explanation = (
-                    free_transfer_advice.explain(plan, target_gw, names)
-                    if use_live_account and plan.allowance.remaining
-                    else None
-                )
-                free_transfer_report.write_comparison(
-                    output, plan, target_gw, names, explanation
-                )
-            if paid is not None:
-                hit_explanation = (
-                    paid_transfer_advice.explain(paid, target_gw, names)
-                    if paid.options
-                    else None
-                )
-                free_transfer_report.write_paid_comparison(
-                    output, paid, names, hit_explanation
-                )
-        elif use_live_account:
-            explanation = live_commentary.Commentary(
-                failure=live_commentary.NO_DATA
-            ).render("The transfer comparison needs a projected starting XI.")
-            if free_transfers.free_allowance(snapshot, next_event).remaining == 0:
-                free_transfer_report.write_no_free_transfers(output, target_gw)
-            else:
-                write(free_transfer_report.TITLE, explanation, "", sep="\n")
-            write(free_transfer_report.PAID_TITLE, explanation, "", sep="\n")
-        chips = chip_advice.assess_chips(
-            snapshot,
-            next_event,
-            bootstrap_data["events"],
-            elements,
-            tuple(fixtures),
-            baseline,
-            plan,
-            paid,
-        )
-        chip_note = chip_explanation.explain(chips) if use_live_account else None
-        chip_report.write_chips(
-            output,
-            chips,
-            names,
-            chip_note,
-            squad_ids=snapshot.player_ids,
-            captain_id=baseline.captain_id if baseline else None,
-        )
+            chip_report.write_chips(
+                output,
+                chips,
+                names,
+                chip_explanation.explain(chips),
+                squad_ids=snapshot.player_ids,
+                captain_id=baseline.captain_id if baseline else None,
+            )
 
         write(f"\n{'=' * 60}")
         write(f"TRANSFER MODE ({format_date.format_date_with_ordinal()})")
@@ -316,7 +317,7 @@ def run_analysis(
                     else "AI features disabled — No API key found in .env."
                 )
             else:
-                ai_response = "No baseline XI replacement options to explain."
+                ai_response = f"No replacement options to explain. {unavailable_reason}"
         elif mode == "wildcard":
             optimization = wildcard_optimizer.optimize_wildcard_squad(
                 wildcard_trimmed,
@@ -422,26 +423,19 @@ def _write_snapshot_details(
     snapshot: SquadSnapshot, target_event: dict, output: StringIO
 ) -> None:
     """Write the live transfer summary or the public snapshot details."""
-    bank = f"£{snapshot.bank / 10:.1f}m" if snapshot.bank is not None else "Unknown"
-    if snapshot.source == "live":
-        print("Source: Live account (editable squad)", file=output)
-        print(f"Bank: {bank}", file=output)
-        remaining = free_transfers.free_allowance(snapshot, target_event).remaining
-        count = remaining if remaining is not None else "Unknown"
-        print(f"Free Transfers: {count}", file=output)
+    if snapshot.source != "live":
+        print(PUBLIC_REPORT_SOURCE, file=output)
+        print(
+            f"Snapshot retrieved: {format_sync_time(snapshot.fetched_at)}", file=output
+        )
         return
 
-    print("Source: Public Team ID (deadline picks)", file=output)
-    print(
-        "Hypothetical individual replacements only: deadline bank and current "
-        "market-price estimates. Free transfers and live affordability "
-        "are unknown.",
-        file=output,
-    )
-    print(f"Snapshot retrieved: {format_sync_time(snapshot.fetched_at)}", file=output)
-    gameweek = f"GW {snapshot.gameweek}" if snapshot.gameweek is not None else "Unknown"
-    print(f"Snapshot gameweek: {gameweek}", file=output)
+    bank = f"£{snapshot.bank / 10:.1f}m" if snapshot.bank is not None else "Unknown"
+    print("Source: Live account (editable squad)", file=output)
     print(f"Bank: {bank}", file=output)
+    remaining = free_transfers.free_allowance(snapshot, target_event).remaining
+    count = remaining if remaining is not None else "Unknown"
+    print(f"Free Transfers: {count}", file=output)
 
 
 def _replacement_checks(
@@ -573,23 +567,27 @@ def process_transfers(checks: list) -> str:
 
 
 def _public_ai_selection(selection: str, checks: list) -> str:
-    """Render only an assessed pair; never relay arbitrary provider text."""
+    """Render the explanation only for a validated replacement pair."""
     try:
         pair = json.loads(selection)
     except (ValueError, TypeError):
         pair = None
     if (
         isinstance(pair, dict)
-        and pair.keys() == {"out", "in"}
-        and all(type(value) is int for value in pair.values())
+        and pair.keys() == {"out", "in", "reason"}
+        and type(pair["out"]) is int
+        and type(pair["in"]) is int
+        and isinstance(pair["reason"], str)
     ):
-        for player, candidates, _ in checks:
-            for candidate in candidates:
-                if (player["id"], candidate["id"]) == (pair["out"], pair["in"]):
-                    return (
-                        f"Illustrative AI pick: {player['web_name']} → "
-                        f"{candidate['web_name']}. See the individual comparison above."
-                    )
+        reason = " ".join(pair["reason"].split())
+        if reason:
+            for player, candidates, _ in checks:
+                for candidate in candidates:
+                    if (player["id"], candidate["id"]) == (pair["out"], pair["in"]):
+                        return (
+                            f"AI Recommendation: {player['web_name']} → "
+                            f"{candidate['web_name']}\nReason: {reason}"
+                        )
     return "No validated AI pick for the hypothetical replacements."
 
 
@@ -599,7 +597,7 @@ def parse_report_content(content):
     sections = []
 
     # Detect mode
-    is_wildcard = "WILDCARD MODE" in content
+    is_wildcard = any(line.strip().startswith("WILDCARD MODE") for line in lines)
 
     if is_wildcard:
         # Wildcard mode parsing
@@ -686,6 +684,10 @@ def parse_report_content(content):
         for line in lines:
             line_stripped = line.strip()
 
+            if in_ai_section:
+                ai_response += line_stripped + "\n"
+                continue
+
             if not line_stripped or "+" in line_stripped:
                 continue
 
@@ -754,8 +756,6 @@ def parse_report_content(content):
             ):
                 if current_replacement:
                     current_replacement["recommendations"] += line_stripped + "\n"
-            elif in_ai_section:
-                ai_response += line_stripped + "\n"
 
         if in_current_team and table_data and headers:
             current_team["tables"].append({"headers": headers, "rows": table_data})
@@ -878,16 +878,25 @@ def view_report(filename: str) -> Response:
     if content.startswith("Report details:\n"):
         header, _, content = content.partition("\n\n")
         details = header.splitlines()[1:]
+    public_report = PUBLIC_REPORT_SOURCE in details
+    if public_report:
+        details = [
+            line
+            for line in details
+            if line == PUBLIC_REPORT_SOURCE
+            or line.startswith(("Target gameweek: ", "Snapshot retrieved: "))
+        ]
     lineup_section, content = lineup_report.extract_lineup(content)
     free_section, content = free_transfer_report.extract_comparison(content)
     paid_section, content = free_transfer_report.extract_paid_comparison(content)
     chips_section, content = chip_report.extract_chips(content)
     sections = parse_report_content(content)
-    sections = [
-        section
-        for section in (lineup_section, free_section, paid_section, chips_section)
-        if section
-    ] + sections
+    if not public_report:
+        sections = [
+            section
+            for section in (lineup_section, free_section, paid_section, chips_section)
+            if section
+        ] + sections
     display_name = format_report_name(filename)
     return private_account_response(
         app.make_response(

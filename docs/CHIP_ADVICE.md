@@ -4,9 +4,9 @@ Run **Transfer Mode (Weekly)** with **Live account** selected. The report shows
 the target gameweek, recommended XI and bench, free and paid transfer
 comparisons, then **Chip advice**. Chip squads are separate scenarios. The app
 never submits lineups, transfers or chips to FPL. **Public Team ID** still
-works for deadline picks; its chip statuses are **Unknown** and it shows no
-account-specific chip scores. **Wildcard Mode (Long Term)** still builds a
-standalone squad from a manual budget without an account or Team ID.
+works for deadline picks and omits the **Chip advice** section.
+**Wildcard Mode (Long Term)** still builds a standalone squad from a manual
+budget without an account or Team ID.
 
 ## Status and timing
 
@@ -108,7 +108,7 @@ doesn't refresh it or require FPL access.
    Successful renewal should produce another live report and update the sync
    time. If renewal is unavailable or rejected, expect **Reconnect needed**
    and **Run with public snapshot** after a failed live run. Select the public
-   option and expect the public source, unknown chips, and no chip scores.
+    option and expect the public source and individual replacement options.
    Verify archived reports still open and that reconnecting restores live
    analysis. No callback, token, Atlas credential or private response needs to
    be copied outside its normal UI or configuration.
