@@ -238,6 +238,8 @@ def _rebuild(
     target: int,
     free: Optional[FreeTransferPlan],
     paid: Optional[PaidTransferPlan],
+    *,
+    confirm_blanks: bool,
 ) -> ChipScenario:
     """Compare legal rebuys against the strongest displayed no-chip plan found."""
     sales = {p.player_id: p.selling_price for p in snapshot.picks}
@@ -270,7 +272,10 @@ def _rebuild(
     if any(gw not in events or not _fixture_counts(fixtures, gw) for gw in weeks):
         raise ComparisonUnavailable("Fixture coverage is incomplete for this horizon.")
     projections = tuple(
-        lineup.project_players(players.values(), events[gw], fixtures) for gw in weeks
+        lineup.project_players(
+            players.values(), events[gw], fixtures, confirm_blanks=confirm_blanks
+        )
+        for gw in weeks
     )
 
     no_chip = [(bundle, 0) for bundle in (free.hold, *free.bundles)]
@@ -345,6 +350,8 @@ def assess_chips(
     baseline: Optional[lineup.LineupRecommendation],
     free: Optional[FreeTransferPlan],
     paid: Optional[PaidTransferPlan],
+    *,
+    confirm_blanks: bool = True,
 ) -> Tuple[ChipAssessment, ...]:
     """Score only eligible chips and select at most one play case."""
     availability = chip_availability(snapshot, target_event)
@@ -373,6 +380,7 @@ def assess_chips(
                     baseline.gameweek,
                     free,
                     paid,
+                    confirm_blanks=confirm_blanks,
                 )
             else:
                 scenario = _baseline_scenario(entry.chip, baseline)

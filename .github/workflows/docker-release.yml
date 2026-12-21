@@ -10,7 +10,20 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r requirements-test.txt
+      - run: python -m pytest tests/
+
   release:
+    needs: test
     uses: hutchybop/docker-workflows/.github/workflows/docker-release-reusable.yml@v1
     with:
       image_name: ${{ github.repository }}

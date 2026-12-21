@@ -39,9 +39,10 @@ shown when season scoring is unavailable.
 
 ## Historical replay
 
-Run `python -m design.replay_live_wildcard --offline` from the repository root.
+Run `python -m design.backtests.replay_live_wildcard --offline` from the
+repository root.
 The replay uses the [pinned pre-deadline bootstrap captures and cached official
-results](../design/ep_next_backtest_output/cache/) also used by the
+results](../design/backtests/ep_next_backtest_output/cache/) also used by the
 [weekly-transfer replay](FREE_TRANSFERS.md#historical-replay). The capture
 timestamps and target deadlines are checked against the official bootstrap;
 scoring uses FPL `stats.total_points` for gameweeks marked finished and checked.

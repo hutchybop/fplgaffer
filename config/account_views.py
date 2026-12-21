@@ -19,6 +19,7 @@ from pymongo import MongoClient, ReadPreference, WriteConcern
 from pymongo.errors import PyMongoError
 from pymongo.read_concern import ReadConcern
 
+from config.forms import csrf_token, require_csrf
 from config.fpl_account import (
     ACCOUNT_COLLECTION,
     AccountError,
@@ -81,14 +82,13 @@ def account_card() -> dict:
         return {"enabled": False}
     if "fpl_browser" not in session:
         session["fpl_browser"] = secrets.token_urlsafe(32)
-        session["fpl_csrf"] = secrets.token_urlsafe(32)
     try:
         status = account.status(session["fpl_browser"])
     except AccountError as error:
         return {"enabled": True, "error": str(error)}
     if status["last_synced"] is not None:
         status["last_synced"] = format_sync_time(status["last_synced"])
-    return {"enabled": True, "csrf": session["fpl_csrf"], **status}
+    return {"enabled": True, "csrf": csrf_token(), **status}
 
 
 def private_account_response(response: Response) -> Response:
@@ -104,15 +104,7 @@ def change_account(action: str) -> Response:
     account = current_app.extensions.get("fpl_account")
     if account is None or action not in {"start", "callback", "cancel", "disconnect"}:
         abort(404)
-    csrf = request.form.getlist("csrf")
-    expected = session.get("fpl_csrf")
-    if (
-        not expected
-        or len(csrf) != 1
-        or not csrf[0].isascii()
-        or not secrets.compare_digest(csrf[0], expected)
-    ):
-        abort(400, "Invalid account form. Reload the home page and try again.")
+    require_csrf("account")
 
     browser = session["fpl_browser"]
     try:

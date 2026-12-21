@@ -24,12 +24,10 @@
                 <span class="navbar-toggler-icon"></span>
             </button>
             <div class="collapse navbar-collapse" id="navbarNav">
-                {% if nav_next_gw and nav_deadline %}
-                <div class="deadline-pill ms-auto mt-3 mt-lg-0">
-                    <span class="deadline-pill__gw">GW {{ nav_next_gw }} Deadline</span>
-                    <span class="deadline-pill__time">{{ nav_deadline }}</span>
+                <div id="nextDeadline" class="deadline-pill ms-auto mt-3 mt-lg-0" hidden>
+                    <span class="deadline-pill__gw"></span>
+                    <span class="deadline-pill__time"></span>
                 </div>
-                {% endif %}
             </div>
         </div>
     </nav>
@@ -58,5 +56,17 @@
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"
             integrity="sha384-geWF76RCwLtnZ8qwWowPQNguL3RmwHVBC9FhGdlKrxdiJJigb/j/68SIy3Te4Bkz"
             crossorigin="anonymous"></script>
+    <script>
+        fetch({{ url_for('next_deadline') | tojson }})
+            .then(response => response.json())
+            .then(({nav_next_gw, nav_deadline}) => {
+                if (!nav_next_gw || !nav_deadline) return;
+                const deadline = document.getElementById('nextDeadline');
+                deadline.querySelector('.deadline-pill__gw').textContent = `GW ${nav_next_gw} Deadline`;
+                deadline.querySelector('.deadline-pill__time').textContent = nav_deadline;
+                deadline.hidden = false;
+            })
+            .catch(() => { /* The rest of the page works without the deadline. */ });
+    </script>
 </body>
 </html>

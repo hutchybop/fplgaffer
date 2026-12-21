@@ -20,6 +20,7 @@ from pymongo.collection import Collection
 from pymongo.errors import AutoReconnect
 
 import web
+from ai import ai_advisor
 from config import account_views, fpl_account, renew_fpl
 from config.account_views import init_account
 
@@ -532,7 +533,7 @@ def test_public_analysis_and_history_with_connection(
 ) -> None:
     ai = Mock(return_value="Synthetic AI recommendation")
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, object()))
-    monkeypatch.setattr(web.ai_advisor, "ai_fpl_helper", ai)
+    monkeypatch.setattr(ai_advisor, "ai_fpl_helper", ai)
     reports = tmp_path / "reports"
     reports.mkdir()
     (reports / "GW_8_report.txt").write_text("Synthetic historical report")
@@ -775,7 +776,7 @@ def test_renewal_failure_preserves_sync_and_public_mode(
     client, _, responses, mocked = signed_in
     ai = Mock(return_value="Synthetic AI recommendation")
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, object()))
-    monkeypatch.setattr(web.ai_advisor, "ai_fpl_helper", ai)
+    monkeypatch.setattr(ai_advisor, "ai_fpl_helper", ai)
     _set_connection(mongo, expires_at=1)
     saved = _connection(mongo)
     responses[REFRESH_CALL] = _reply(

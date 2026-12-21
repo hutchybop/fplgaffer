@@ -16,9 +16,10 @@ def compute_ml_ratings(players, attribute_weights, mode="wildcard"):
     # ----- Helper functions -----
     def safe_float(v):
         try:
-            return float(v)
-        except Exception:
+            number = float(v)
+        except (TypeError, ValueError, OverflowError):
             return 0.0
+        return number if np.isfinite(number) else 0.0
 
     # ----- Convert to DataFrame -----
     df = pd.DataFrame(players)

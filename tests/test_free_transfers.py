@@ -9,6 +9,7 @@ import pytest
 import requests
 
 import web
+from ai import ai_advisor, free_transfer_advice
 from models import free_transfers, lineup
 from models.squad_snapshot import SquadSnapshot
 from test_squad_analysis import (
@@ -276,7 +277,7 @@ def test_live_report_with_mocked_upstream_and_ai(
     monkeypatch.setattr(requests, "get", lambda url, **kw: fake_fpl("GET", url, **kw))
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
     monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
-    monkeypatch.setattr(web.ai_advisor, "request_ai_text", ai)
+    monkeypatch.setattr(ai_advisor, "request_ai_text", ai)
 
     html = run_report(web.app.test_client(), source="live", num_replacements=15)
     assert "Projected points account for availability." not in html
@@ -305,7 +306,7 @@ def test_live_report_with_mocked_upstream_and_ai(
     (args,) = [
         call.args
         for call in ai.call_args_list
-        if call.args[1].startswith(web.free_transfer_advice.FREE_TRANSFER_PROMPT)
+        if call.args[1].startswith(free_transfer_advice.FREE_TRANSFER_PROMPT)
     ]
     payload = json.loads(args[0])
     assert {option["option_id"] for option in payload["eligible_picks"]} >= {
@@ -326,14 +327,14 @@ def test_live_report_without_starting_xi_explains_missing_transfer_data(
     monkeypatch.setattr(requests, "request", fake_fpl)
     monkeypatch.setattr(requests, "get", lambda url, **kw: fake_fpl("GET", url, **kw))
     monkeypatch.setattr(
-        web.lineup,
+        lineup,
         "recommend_lineup",
         Mock(side_effect=lineup.LineupUnavailable("No XI")),
     )
     ai = Mock(return_value='{"pick":null,"observations":["bboost"]}')
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
     monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
-    monkeypatch.setattr(web.ai_advisor, "request_ai_text", ai)
+    monkeypatch.setattr(ai_advisor, "request_ai_text", ai)
 
     html = run_report(web.app.test_client(), source="live", num_replacements=0)
     assert html.count("AI commentary unavailable: No planner data to explain.") == 2

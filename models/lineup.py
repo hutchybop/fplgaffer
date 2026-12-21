@@ -163,7 +163,11 @@ def _bench_order(
 
 
 def project_players(
-    elements: Iterable[dict], target_event: dict, fixtures: Iterable[dict]
+    elements: Iterable[dict],
+    target_event: dict,
+    fixtures: Iterable[dict],
+    *,
+    confirm_blanks: bool = True,
 ) -> Dict[int, PlayerProjection]:
     """Project public player records once for the target gameweek."""
     fixture_counts = Counter(
@@ -174,12 +178,14 @@ def project_players(
     )
     projections = {}
     for player in elements:
-        position = POS_MAP.get(player.get("element_type"))
-        if position is None:
+        element_type = player.get("element_type")
+        if type(element_type) is not int or element_type not in POS_MAP:
             continue
+        position = POS_MAP[element_type]
         fixtures_for_player = None
         if fixture_counts and type(player.get("team")) is int:
-            fixtures_for_player = fixture_counts[player["team"]]
+            count = fixture_counts[player["team"]]
+            fixtures_for_player = count if count or confirm_blanks else None
         projections[player["id"]] = _project(
             player, position, bool(target_event.get("is_next")), fixtures_for_player
         )
@@ -208,6 +214,8 @@ def recommend_lineup(
     elements: Iterable[dict],
     target_event: dict,
     fixtures: Iterable[dict] = (),
+    *,
+    confirm_blanks: bool = True,
 ) -> LineupRecommendation:
     """Pick a legal XI from raw FPL elements. See docs/LINEUP.md for the policy.
 
@@ -216,6 +224,7 @@ def recommend_lineup(
         elements: Public bootstrap-static player records, before rating or cleaning.
         target_event: The selected upcoming event from the same bootstrap response.
         fixtures: Public season fixtures; an absent target schedule means unknown.
+        confirm_blanks: Whether absence from a populated round confirms a blank.
 
     Returns:
         The baseline lineup, captaincy and ordered bench for the target gameweek.
@@ -241,7 +250,9 @@ def recommend_lineup(
     if len(squad) != 15 or {player["id"] for player in squad} != owned:
         raise LineupUnavailable("The squad could not be matched to the player data.")
 
-    projections = project_players(squad, target_event, fixtures)
+    projections = project_players(
+        squad, target_event, fixtures, confirm_blanks=confirm_blanks
+    )
     if len(projections) != 15:
         raise LineupUnavailable("A squad player is missing a valid FPL position.")
     if Counter(p.position for p in projections.values()) != SQUAD_COUNTS:

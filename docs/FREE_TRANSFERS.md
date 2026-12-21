@@ -1,8 +1,8 @@
 # Weekly transfer comparisons
 
-The report compares holding the current squad with up to three bundles per
-transfer count, from one to the confirmed remaining allowance. The comparison
-uses **the target gameweek only**, scored with the
+The live weekly report compares holding the current squad with up to three
+bundles per transfer count, from one to the confirmed remaining allowance. The
+comparison uses **the target gameweek only**, scored with the
 [lineup projection policy](LINEUP.md), excluding captaincy bonuses and autosub
 points. The options and scores also feed chip advice. When no free transfers
 remain, the free card shows the zero allowance without a search for free
@@ -119,7 +119,7 @@ windows overlap. The replay did not support switching to four-week ordering.
 
 ## Deferred deployment verification
 
-After all phases are complete, deploy using the private HTTPS and Atlas setup
+Deploy using the private HTTPS and Atlas setup
 in the [README](../readme.md), retaining the reports mount. Open `/health` on
 the deployed app and expect HTTP 200. From the home page choose
 **Connect FPL Account → Open PL sign-in in a new tab**. Sign in on the PL tab,

@@ -1,6 +1,7 @@
 """Validate live report picks and observations independently."""
 
 import json
+import logging
 from dataclasses import dataclass
 from typing import Collection, Dict, List, Optional, Tuple
 
@@ -8,6 +9,8 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from ai import ai_advisor
 from config import constants, settings
+
+logger = logging.getLogger(__name__)
 
 REPLY_FORMAT = """
 Return only a JSON object with fields "pick" and "observations".
@@ -114,7 +117,7 @@ def _request(
         raw = ai_advisor.request_ai_text(
             json.dumps(payload, ensure_ascii=False),
             prompt + REPLY_FORMAT,
-            client.with_options(timeout=8.0, max_retries=0),
+            client.with_options(timeout=settings.AI_TIMEOUT, max_retries=0),
             model,
         )
     except APITimeoutError:
@@ -125,7 +128,8 @@ def _request(
         return Commentary(
             failure=f"The AI provider rejected the request (HTTP {error.status_code})."
         )
-    except Exception:
+    except Exception as error:
+        logger.warning("Live AI commentary failed (%s)", type(error).__name__)
         return Commentary(failure="The AI request could not be completed.")
 
     try:

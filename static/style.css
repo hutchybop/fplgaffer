@@ -46,6 +46,10 @@ body {
     line-height: 1.2;
 }
 
+.deadline-pill[hidden] {
+    display: none;
+}
+
 .deadline-pill__gw {
     color: #ffd4dc;
     font-size: 0.78rem;
@@ -215,18 +219,6 @@ body {
     border-radius: 5px;
     white-space: pre-wrap;
     word-wrap: break-word;
-}
-
-.ai-response {
-    background-color: rgba(0, 0, 0, 0.3);
-    padding: 20px;
-    border-radius: 8px;
-    color: var(--text-light);
-    font-family: 'Courier New', monospace;
-    font-size: 0.9rem;
-    white-space: pre-wrap;
-    word-wrap: break-word;
-    border-left: 4px solid var(--highlight-color);
 }
 
 .footer {

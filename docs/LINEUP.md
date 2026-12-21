@@ -6,8 +6,9 @@ require one starting goalkeeper, 3–5 defenders, 2–5 midfielders and 1–3 fo
 with ten outfield starters. The other goalkeeper covers only the starting
 goalkeeper. Each outfield sub can enter only if they play and the resulting
 formation is legal. The lineup uses the selected 15, ignoring saved lineup and
-captaincy. A public deadline snapshot can be used, with its source and snapshot
-gameweek shown separately from the recommendation gameweek.
+captaincy. Live weekly reports show the Starting XI and Bench tables. Public
+weekly reports use the same lineup policy to choose the hypothetical sale pool
+and show the snapshot gameweek separately from the recommendation gameweek.
 
 ## Projections
 
@@ -16,9 +17,10 @@ gameweek shown separately from the recommendation gameweek.
   `points_per_game`. Zero is a valid supplied value. Missing all inputs gives a
   zero estimate tagged **No projection**.
 - Treat `ep_next` as a gameweek input, so it isn't multiplied for doubles. Scale
-  the per-match fallbacks by scheduled fixture count; assume one match when the
-  target's schedule is missing. In a populated target schedule a club without
-  a fixture has zero appearance chance and zero projected points.
+  the per-match fallbacks by known fixture counts; assume one match when a
+  club's target schedule is unknown. A club without a fixture is only treated as
+  blank in a populated target round when the season fixture inventory is complete
+  and every fixture has an assigned gameweek.
 - Multiply the estimate by the target-round appearance chance. Unavailable or
   ineligible players get 0%. Otherwise use FPL's reported next-round chance if
   the target is flagged `is_next`. With no applicable percentage, assume 100%

@@ -10,10 +10,14 @@ import mongomock
 import pytest
 import requests
 from flask.testing import FlaskClient
+from pulp import PulpSolverError
 
 import web
+from ai import ai_advisor
 from config.fpl_account import ACCOUNT_ID, FPL_API, FPLAccount
+from models import lineup, ratings, wildcard_optimizer
 from models.squad_snapshot import SquadSnapshot, format_sync_time
+from utils.report_view import parse_report
 
 LIVE_ENTRY = 910001
 PUBLIC_ENTRY = 910002
@@ -128,7 +132,7 @@ def analysis(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple:
     monkeypatch.setattr(requests, "request", upstream)
     monkeypatch.setattr(requests, "get", lambda url, **kw: upstream("GET", url, **kw))
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, object()))
-    monkeypatch.setattr(web.ai_advisor, "ai_fpl_helper", ai)
+    monkeypatch.setattr(ai_advisor, "ai_fpl_helper", ai)
     monkeypatch.setattr(web, "_nav_deadline_cache", {"timestamp": 0, "data": {}})
     monkeypatch.setattr(web.constants, "TEAM_ID", str(PUBLIC_ENTRY))
     monkeypatch.setitem(web.app.config, "TESTING", True)
@@ -166,6 +170,20 @@ def test_live_uses_verified_entry_and_sale_price(
     ]
     assert "Fixture P16" in live
     assert "Lineup recommendation" in live and "<caption>Starting XI</caption>" in live
+    my_team_table = live.split("👥 My Team", 1)[1].split("</table>", 1)[0]
+    headers = re.findall(r"<th>(.*?)</th>", my_team_table)
+    for caption, size in (("Starting XI", 11), ("Bench", 4)):
+        after_caption = live.split(f"<caption>{caption}</caption>", 1)[1]
+        table = after_caption.split("</table>", 1)[0]
+        assert re.findall(r"<th>(.*?)</th>", table) == headers
+        rows = re.findall(r"<tr>\s*(<td>.*?)</tr>", table, re.S)
+        assert len(rows) == size
+        assert all(len(re.findall(r"<td>", row)) == len(headers) for row in rows)
+    assert re.search(r"<td>Fixture P\d+ \(Captain\)</td>", live)
+    assert re.search(
+        r"<td>Fixture P16 \(Outfield sub \d\)</td>\s*<td>T8</td>",
+        live,
+    )
     assert "Fixture P01" not in live
     assert "Fixture P21" in live  # Costs 52, exactly bank (7) plus sale price (45).
     assert "Fixture P17" not in live  # Costs 53, below bank plus market price (57).
@@ -226,6 +244,52 @@ def test_explicit_and_configured_public_entries_are_request_local(
         )
 
 
+@pytest.mark.parametrize("picks_status", [200, 404, 503])
+def test_public_picks_during_deadline_rollover(
+    analysis: tuple, picks_status: int
+) -> None:
+    client, upstream, _, _ = analysis
+    data = deepcopy(BOOTSTRAP)
+    now = int(time.time())
+    data["events"][1]["deadline_time_epoch"] = now - 60
+    data["events"].append({"id": 10, "deadline_time_epoch": now + 600})
+    new_picks_url = f"{FPL_API}/entry/{PUBLIC_ENTRY}/event/9/picks/"
+
+    def upstream_response(method: str, url: str, **kw: Any) -> Mock:
+        if url == web.constants.BOOTSTRAP_URL:
+            return Mock(status_code=200, **{"json.return_value": data})
+        if url == new_picks_url:
+            response = requests.Response()
+            response.status_code = picks_status
+            picks = public_picks(1, 11)
+            picks["entry_history"]["event"] = 9
+            return Mock(
+                status_code=picks_status,
+                raise_for_status=response.raise_for_status,
+                **{"json.return_value": picks},
+            )
+        return fake_upstream(method, url, **kw)
+
+    upstream.side_effect = upstream_response
+    response = client.post("/analyze", data={"source": "public"}, follow_redirects=True)
+    urls = [
+        call.args[1] for call in upstream.call_args_list if "/entry/" in call.args[1]
+    ]
+    if picks_status == 503:
+        assert response.request.path == "/"
+        assert "Could not read public deadline picks." in response.text
+        assert urls == [new_picks_url]
+    else:
+        assert response.request.path == "/report/GW_10_report.txt"
+        assert "Target gameweek: GW 10" in response.text
+        if picks_status == 404:
+            assert "Snapshot gameweek: GW 8" in response.text
+            assert urls == [new_picks_url, public_url(PUBLIC_ENTRY)]
+        else:
+            assert "Snapshot gameweek: GW 9" in response.text
+            assert urls == [new_picks_url]
+
+
 def test_normalizes_optional_fields_without_assuming_transfer_allowance() -> None:
     live = SquadSnapshot.from_fpl(LIVE_PICKS, "live", LIVE_ENTRY, SYNCED)
     assert live.player_ids == tuple(range(2, 17))
@@ -280,6 +344,40 @@ def test_missing_live_sale_price_does_not_use_market_price(analysis: tuple) -> N
     assert "Sale price unavailable; affordability not checked." in report
     assert "Fixture P17" not in report and "Fixture P21" not in report
     assert "Top Recommendations:" not in report
+
+
+@pytest.mark.parametrize("source", ["live", "public"])
+def test_owned_starter_without_market_price_stays_in_weekly_report(
+    analysis: tuple, tmp_path: Path, source: str
+) -> None:
+    client, upstream, _, _ = analysis
+    data = deepcopy(BOOTSTRAP)
+    data["elements"][1]["now_cost"] = 0  # P02, a projected starting defender.
+    upstream.side_effect = lambda method, url, **kw: (
+        Mock(status_code=200, **{"json.return_value": data})
+        if url == web.constants.BOOTSTRAP_URL
+        else fake_upstream(method, url, **kw)
+    )
+    run_report(client, source=source, num_replacements=15)
+    _, sections = parse_report((tmp_path / "reports" / "GW_9_report.txt").read_text())
+    team = next(section for section in sections if section["title"] == "My Team")
+    row = next(row for row in team["tables"][0]["rows"] if row[0] == "Fixture P02")
+    assert row[4] == ""
+    replacement = next(
+        section
+        for section in sections
+        if section["title"].startswith("Replace: Fixture P02")
+    )
+    assert "market price unavailable" in replacement["title"]
+    if source == "live":
+        assert "Fixture P21 - £0.7m more" in replacement["recommendations"]
+        assert "Fixture P17" not in replacement["recommendations"]
+    else:
+        assert (
+            replacement["note"]
+            == "Market price unavailable; affordability not checked."
+        )
+        assert not replacement["tables"]
 
 
 @pytest.mark.parametrize(
@@ -347,6 +445,146 @@ def test_manual_wildcard_without_entry_or_account(
     assert client.get("/results").headers["Location"] == "/report/Wildcard_report.txt"
 
 
+def test_preseason_wildcard_targets_first_deadline(analysis: tuple) -> None:
+    client, upstream, _, _ = analysis
+    data = deepcopy(BOOTSTRAP)
+    now = int(time.time())
+    data["events"] = [
+        {"id": 1, "deadline_time_epoch": now + 600},
+        {"id": 2, "deadline_time_epoch": now + 1200},
+    ]
+    upstream.side_effect = lambda method, url, **kw: (
+        Mock(status_code=200, **{"json.return_value": data})
+        if url == web.constants.BOOTSTRAP_URL
+        else fake_upstream(method, url, **kw)
+    )
+    report = run_report(client, mode="wildcard", team_cost=99.5)
+    assert "Target gameweek: GW 1" in report
+
+
+def test_finished_season_does_not_target_the_final_round(analysis: tuple) -> None:
+    client, upstream, _, _ = analysis
+    data = deepcopy(BOOTSTRAP)
+    data["events"] = [{"id": 38, "is_current": True, "finished": True}]
+    upstream.side_effect = lambda method, url, **kw: (
+        Mock(status_code=200, **{"json.return_value": data})
+        if url == web.constants.BOOTSTRAP_URL
+        else fake_upstream(method, url, **kw)
+    )
+    response = client.post("/analyze", data={"source": "public"}, follow_redirects=True)
+    assert "No upcoming FPL deadline is available" in response.text
+    assert response.request.path == "/"
+    assert all(
+        call.args[1] == web.constants.BOOTSTRAP_URL for call in upstream.call_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    "fixtures, unavailable",
+    [([{"event": 9, "team_h": 1, "team_a": 2}], False), ({"bad": "payload"}, True)],
+)
+def test_unreliable_fixture_feed_keeps_lineup_without_inventing_blanks(
+    analysis: tuple, fixtures: object, unavailable: bool
+) -> None:
+    client, upstream, _, _ = analysis
+    upstream.side_effect = lambda method, url, **kw: (
+        Mock(status_code=200, **{"json.return_value": fixtures})
+        if url == web.constants.FIXTURE_URL
+        else fake_upstream(method, url, **kw)
+    )
+    report = run_report(client, source="live")
+    assert "<caption>Starting XI</caption>" in report
+    assert "Blank gameweek" not in report
+    assert ("Fixture data unavailable" in report) is unavailable
+
+
+def test_out_of_range_fixture_does_not_create_weekly_blank(
+    analysis: tuple, wildcard_upstream: tuple
+) -> None:
+    client, _, _, _ = analysis
+    _, _, fixtures = wildcard_upstream
+    fixture = next(
+        f for f in fixtures if f["event"] == 38 and min(f["team_h"], f["team_a"]) <= 8
+    )
+    fixture["event"] = 39
+
+    report = run_report(client, source="live")
+    assert "<caption>Starting XI</caption>" in report
+    assert "Blank gameweek" not in report
+    assert "Fixture data unavailable" in report
+
+
+def test_malformed_bootstrap_explains_why_analysis_cannot_start(
+    analysis: tuple,
+) -> None:
+    client, upstream, ai, _ = analysis
+    upstream.side_effect = lambda *_args, **_kw: Mock(
+        status_code=200, **{"json.return_value": {"events": []}}
+    )
+    response = client.post("/analyze", data={"source": "live"}, follow_redirects=True)
+    assert response.request.path == "/"
+    assert "FPL returned invalid player or gameweek data." in response.text
+    ai.assert_not_called()
+
+
+def test_manual_wildcard_keeps_squad_when_ai_client_fails(
+    analysis: tuple, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, _, _, _ = analysis
+    monkeypatch.setattr(
+        web.settings, "ai_client", Mock(side_effect=RuntimeError(PRIVATE_MARKER))
+    )
+    report = run_report(client, mode="wildcard", team_cost=99.5)
+    assert "Squad:" in report and "AI explanation unavailable" in report
+    assert PRIVATE_MARKER not in report and PRIVATE_MARKER not in caplog.text
+
+
+def test_manual_wildcard_keeps_tables_when_solver_fails(
+    analysis: tuple, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, _, ai, _ = analysis
+    monkeypatch.setattr(
+        wildcard_optimizer,
+        "PULP_CBC_CMD",
+        Mock(side_effect=PulpSolverError(PRIVATE_MARKER)),
+    )
+    report = run_report(client, mode="wildcard", team_cost=99.5)
+    for position in ("GOALKEEPERS", "DEFENDERS", "MIDFIELDERS", "FORWARDS"):
+        assert f"TOP {position}" in report
+    assert "Wildcard optimizer unavailable" in report and "Squad:" not in report
+    assert PRIVATE_MARKER not in report and PRIVATE_MARKER not in caplog.text
+    ai.assert_not_called()
+
+
+def test_manual_wildcard_ignores_nonfinite_objective_inputs(analysis: tuple) -> None:
+    client, upstream, _, _ = analysis
+    data = deepcopy(BOOTSTRAP)
+    data["elements"][1]["points_per_game"] = "nan"
+    upstream.side_effect = lambda method, url, **kw: (
+        Mock(status_code=200, **{"json.return_value": data})
+        if url == web.constants.BOOTSTRAP_URL
+        else fake_upstream(method, url, **kw)
+    )
+    report = run_report(client, mode="wildcard", team_cost=99.5)
+    assert "Squad:" in report and "Diagnostics:" in report
+
+
+def test_manual_wildcard_excludes_explicitly_ineligible_buys(analysis: tuple) -> None:
+    client, upstream, ai, _ = analysis
+    data = deepcopy(BOOTSTRAP)
+    goalkeepers = [p for p in data["elements"] if p["element_type"] == 1]
+    for player in goalkeepers[1:]:
+        player["can_transact"] = False
+    upstream.side_effect = lambda method, url, **kw: (
+        Mock(status_code=200, **{"json.return_value": data})
+        if url == web.constants.BOOTSTRAP_URL
+        else fake_upstream(method, url, **kw)
+    )
+    report = run_report(client, mode="wildcard", team_cost=99.5)
+    assert "No feasible wildcard squad" in report
+    ai.assert_not_called()
+
+
 @pytest.fixture
 def wildcard_upstream(analysis: tuple) -> tuple:
     _, upstream, _, _ = analysis
@@ -403,7 +641,7 @@ def test_live_wildcard_run_history_privacy_and_optional_ai(
     notes = "- Private-account-safe notes\n\n- +2 projected points | minutes risk"
     ai.side_effect = [notes, RuntimeError(PRIVATE_MARKER), notes]
     monkeypatch.setattr(
-        web.ratings,
+        ratings,
         "compute_ml_ratings",
         lambda players, *_: [dict(p, rating=p["id"]) for p in players],
     )
@@ -594,9 +832,10 @@ def test_public_report_with_ai_disabled_and_history(
     monkeypatch.setattr(web.settings, "ai_client", lambda: (False, None))
     html = run_report(client, source="public", num_replacements=2)
     details = html.split('<div class="alert alert-info">', 1)[1].split("</div>", 1)[0]
-    target, source, timestamp = re.findall(r"<li>(.*?)</li>", details)
+    target, source, snapshot_week, timestamp = re.findall(r"<li>(.*?)</li>", details)
     assert target == "Target gameweek: GW 9"
     assert source == "Source: Public Team ID (deadline picks)"
+    assert snapshot_week == "Snapshot gameweek: GW 8"
     assert re.fullmatch(
         r"Snapshot retrieved: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", timestamp
     )
@@ -610,7 +849,7 @@ def test_public_report_with_ai_disabled_and_history(
 
     report = tmp_path / "reports" / "GW_9_report.txt"
     header, _, body = report.read_text().partition("\n\n")
-    assert header.splitlines()[1:] == [target, source, timestamp]
+    assert header.splitlines()[1:] == [target, source, snapshot_week, timestamp]
     retired_cards = (
         "Lineup recommendation",
         "Free transfer comparison",
@@ -621,7 +860,7 @@ def test_public_report_with_ai_disabled_and_history(
     archived = tmp_path / "reports" / "GW_9_report_2.txt"
     archived.write_text(
         header
-        + "\nSnapshot gameweek: GW 8\nBank: £1.1m\n\n"
+        + "\nBank: £1.1m\n\n"
         + "".join(f"{title}\nRetired content\n\n" for title in retired_cards)
         + body
     )
@@ -662,7 +901,7 @@ def test_only_projected_starters_are_in_public_transfer_payload(
 
     ai.side_effect = select_first_candidate
     html = run_report(client, source="public", num_replacements=15)
-    baseline = web.lineup.recommend_lineup(
+    baseline = lineup.recommend_lineup(
         tuple(range(1, 16)), BOOTSTRAP["elements"], BOOTSTRAP["events"][1], []
     )
     baseline_names = {f"Fixture P{player_id:02}" for player_id in baseline.starter_ids}

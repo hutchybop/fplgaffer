@@ -2,6 +2,52 @@ from typing import Optional, TextIO
 
 from tabulate import tabulate
 
+PLAYER_HEADERS = (
+    "Name",
+    "Team",
+    "Rating",
+    "Pos",
+    "Cost",
+    "Form",
+    "Exp Pts",
+    "Pts",
+    "Mins",
+    "Pts/£m",
+    "Owned",
+    "Chance of PLaying",
+    "News",
+)
+
+
+def player_row(player: dict, *, chance_of_playing: Optional[str] = None) -> list:
+    """Format the shared player columns, with an optional lineup availability label."""
+    cost = player.get("now_cost(m)")
+    total_points = player.get("total_points")
+    ppm = (
+        round(total_points / cost, 2)
+        if cost is not None and cost > 0 and type(total_points) is int
+        else ""
+    )
+    owned = player.get("selected_by_percent")
+    chance = player.get("chance_of_playing_next_round")
+    if chance_of_playing is None:
+        chance_of_playing = f"{chance}%" if chance is not None else "High"
+    return [
+        player.get("web_name", ""),
+        player.get("team_name", ""),
+        player.get("rating", ""),
+        player.get("pos", ""),
+        f"£{cost}m" if cost is not None else "",
+        player.get("form", ""),
+        player.get("ep_next", ""),
+        player.get("total_points", ""),
+        player.get("minutes", ""),
+        ppm,
+        f"{owned}%" if owned not in (None, "") else "",
+        chance_of_playing,
+        player.get("news", ""),
+    ]
+
 
 def print_players(players: list, *, file: Optional[TextIO] = None) -> None:
     """
@@ -11,51 +57,8 @@ def print_players(players: list, *, file: Optional[TextIO] = None) -> None:
     Returns:
         print of table containing player attributes
     """
-    # Prepare table data
-    table_data = []
-    for player in players:
-        # Calculate value for money (points per million)
-        cost = player.get("now_cost(m)", 0)
-        total_points = player.get("total_points", 0)
-        ppm = round((total_points / cost), 2) if cost > 0 else 0.0
-        # Add data for player
-        table_data.append(
-            [
-                player.get("web_name", ""),
-                player.get("team_name", ""),
-                player.get("rating", ""),
-                player.get("pos", ""),
-                f'£{player.get("now_cost(m)", "")}m',
-                player.get("form", ""),
-                player.get("ep_next", ""),
-                player.get("total_points", ""),
-                player.get("minutes", ""),
-                ppm,
-                f'{player.get("selected_by_percent", "")}%',
-                (
-                    f"{player.get('chance_of_playing_next_round', '')}%"
-                    if player.get("chance_of_playing_next_round") is not None
-                    else "High"
-                ),
-                player.get("news", ""),
-            ]
-        )
-    headers = [
-        "Name",
-        "Team",
-        "Rating",
-        "Pos",
-        "Cost",
-        "Form",
-        "Exp Pts",
-        "Pts",
-        "Mins",
-        "Pts/£m",
-        "Owned",
-        "Chance of PLaying",
-        "News",
-    ]
-    print(tabulate(table_data, headers=headers, tablefmt="grid"), file=file)
+    table_data = [player_row(player) for player in players]
+    print(tabulate(table_data, headers=PLAYER_HEADERS, tablefmt="grid"), file=file)
 
 
 def print_replacement_impact(
@@ -91,27 +94,3 @@ def print_replacement_impact(
             f"(Rating: {candidate['rating']:.1f})",
             file=file,
         )
-
-
-def print_ai_response(API_KEY, resp):
-    """
-    Print AI response with appropriate formatting.
-    Args:
-        API_KEY: boolean indicating if API key is available
-        resp: AI response string
-    Returns:
-        None: prints formatted response to console
-    """
-    if API_KEY:
-        print("\n" + "=" * 60)
-        print("AI Response")
-        print("=" * 60)
-        print(resp)
-        print("\n")
-    else:
-        print("\n" + "=" * 60)
-        print("AI Response")
-        print("=" * 60)
-        print("AI features disabled - No API key found in .env")
-        print("Read readme.md for help")
-        print("\n")

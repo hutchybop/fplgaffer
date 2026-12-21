@@ -1,7 +1,8 @@
+import logging
 import statistics
-import sys
 import time
-from typing import Optional
+from math import isfinite
+from typing import Collection, Optional
 
 import requests
 from openai import OpenAI
@@ -9,68 +10,80 @@ from openai import OpenAI
 from config import constants
 from models.squad_snapshot import InvalidSquad, SquadSnapshot
 
+logger = logging.getLogger(__name__)
+AI_TIMEOUT = 8.0
 
-def validate_team_id():
-    """
-    Validate that FPL team ID is configured in environment variables.
-    Args:
-        None
-    Returns:
-        None: exits program if team ID not found
-    """
-    # Validate TEAM_ID is in .env
-    if not constants.TEAM_ID:
-        print("No FPL team ID found in .env file")
-        print("Please add: FPL_TEAM_ID=<your_team_id> to your .env file")
-        print("Refer to README.md for setup instructions")
-        sys.exit(1)
+
+class FPLDataError(Exception):
+    """Public FPL data was unavailable or invalid."""
 
 
 def ai_client():
-    """
-    Initialize and configure AI API client based on available key.
-    Args:
-        None
-    Returns:
-        tuple: (API_KEY, client) - API availability flag and client instance
-    """
-    # Create client
-    API_KEY = True
-    print("\n")
-    print("=" * 60)
-    print("AI API KEY STATUS")
-    print("=" * 60)
-    if constants.ZEN_API_KEY:
-        client = OpenAI(base_url=constants.AI_BASE_URL, api_key=constants.ZEN_API_KEY)
-        print("ZEN API key available")
-    else:
-        client = None
-        API_KEY = False
-        print("No AI API key available, AI function disabled")
-    print("=" * 60)
-    return API_KEY, client
+    """Create the optional AI client with a request time limit and no retries."""
+    if not constants.ZEN_API_KEY:
+        return False, None
+    return True, OpenAI(
+        base_url=constants.AI_BASE_URL,
+        api_key=constants.ZEN_API_KEY,
+        timeout=AI_TIMEOUT,
+        max_retries=0,
+    )
 
 
-def fetch_fixture_data():
-    """
-    "Fetch fixture data from FPL API.
-    Returns:
-        response: json of all FPL fixture data
-    """
-    response = requests.get(constants.FIXTURE_URL)
-    response.raise_for_status()  # Stops code if error in response
-    return response.json()
+def _read_public_data(url: str, resource: str, timeout: int) -> object:
+    try:
+        response = requests.get(url, timeout=timeout)
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as error:
+        logger.warning("FPL %s request failed (%s)", resource, type(error).__name__)
+        raise FPLDataError(f"Could not retrieve FPL's {resource}.") from None
 
 
-def fetch_bootstrap_data():
-    """
-    Fetch bootstrap data from FPL API.
-    Returns:
-        response: json of all FPL bootstrap data
-    """
-    response = requests.get(constants.BOOTSTRAP_URL)
-    response.raise_for_status()  # Stops code if error in response
-    return response.json()
+def fetch_fixture_data() -> list:
+    fixtures = _read_public_data(constants.FIXTURE_URL, "fixtures", timeout=10)
+    if not isinstance(fixtures, list) or not all(
+        isinstance(fixture, dict)
+        and all(
+            type(fixture.get(side)) is int and fixture[side] > 0
+            for side in ("team_h", "team_a")
+        )
+        and fixture["team_h"] != fixture["team_a"]
+        and (
+            fixture.get("event") is None
+            or (
+                type(fixture["event"]) is int
+                and 1 <= fixture["event"] <= constants.FINAL_GAMEWEEK
+            )
+        )
+        for fixture in fixtures
+    ):
+        logger.warning("FPL returned an invalid fixture list")
+        raise FPLDataError("FPL returned an invalid fixture list.")
+    return fixtures
+
+
+def fetch_bootstrap_data(*, timeout: int = 10) -> dict:
+    data = _read_public_data(
+        constants.BOOTSTRAP_URL, "player and gameweek data", timeout
+    )
+    if isinstance(data, dict) and all(
+        _valid_records(data.get(key)) for key in ("events", "teams", "elements")
+    ):
+        return data
+    logger.warning("FPL returned invalid player or gameweek data")
+    raise FPLDataError("FPL returned invalid player or gameweek data.")
+
+
+def _valid_records(rows: object) -> bool:
+    return (
+        isinstance(rows, list)
+        and all(
+            isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0
+            for row in rows
+        )
+        and len({row["id"] for row in rows}) == len(rows)
+    )
 
 
 def team_stats(bootstrap_data, fixture_data, num_fix=3):
@@ -87,17 +100,27 @@ def team_stats(bootstrap_data, fixture_data, num_fix=3):
     # Initialize with team names and strengths
     for team in bootstrap_data["teams"]:
         team_id = team["id"]
-        team_data[team_id] = {"name": team["short_name"], "strength": team["strength"]}
+        team_data[team_id] = {
+            "name": team.get("short_name", ""),
+            "strength": team.get("strength", 0),
+        }
     # Calculate fixture difficulties for each team
     for team_id in team_data.keys():
         team_fixtures = []
         for fixture in fixture_data:
             if (
-                fixture["team_h"] == team_id or fixture["team_a"] == team_id
-            ) and not fixture["finished"]:
+                (fixture["team_h"] == team_id or fixture["team_a"] == team_id)
+                and fixture.get("finished") is False
+                and all(
+                    type(fixture.get(key)) is int
+                    for key in ("team_h_difficulty", "team_a_difficulty")
+                )
+            ):
                 team_fixtures.append(fixture)
         # Sort by kickoff time and take next N fixtures
-        team_fixtures.sort(key=lambda x: x["kickoff_time"] or "")
+        team_fixtures.sort(
+            key=lambda f: (not f.get("kickoff_time"), str(f.get("kickoff_time") or ""))
+        )
         next_fixtures = team_fixtures[:num_fix]
         # Calculate average difficulty
         difficulties = []
@@ -123,19 +146,24 @@ def safe_chance(v):
     if v in [None, "None", ""]:
         return float(100)  # assume 100% if missing
     try:
-        return float(v)
-    except Exception:
+        chance = float(v)
+        return chance if isfinite(chance) and 0 <= chance <= 100 else 100.0
+    except (TypeError, ValueError):
         return 100.0  # fallback
 
 
 def format_all_players(
-    bootstrap_data: dict, fixture_data: Optional[list] = None
+    bootstrap_data: dict,
+    fixture_data: Optional[list] = None,
+    *,
+    owned_ids: Collection[int] = (),
 ) -> list:
     """
     Format all player data with team statistics.
     Args:
         bootstrap_data: json of all the FPL bootstrap data (fetch_bootstrap_data)
         fixture_data: already fetched public fixtures, if supplied
+        owned_ids: squad players to retain even if their market price is unknown
     Returns:
         player: List of player dict with team stats
     """
@@ -144,13 +172,21 @@ def format_all_players(
     team_data = team_stats(bootstrap_data, fixture_data)
     players = []
     for el in bootstrap_data["elements"]:
+        market_price = el.get("now_cost")
+        if type(market_price) is not int or market_price <= 0:
+            if el["id"] not in owned_ids:
+                continue
+            market_price = None
         team_id = el.get("team")
-        team_info = team_data.get(team_id, {"name": "", "strength": 0, "fix_diff": 2.5})
+        team_info = team_data.get(
+            team_id if type(team_id) is int else None,
+            {"name": "", "strength": 0, "fix_diff": 2.5},
+        )
         player = {
             "web_name": el.get("web_name", ""),
             "element_type": el.get("element_type", ""),
             "id": el.get("id", ""),
-            "now_cost": el.get("now_cost", ""),
+            "now_cost": market_price,
             "team_name": team_info["name"],
             "team_strength": team_info["strength"],
             "team_fix_dif": team_info["fix_diff"],
@@ -192,56 +228,55 @@ def format_all_players(
     return players
 
 
-def get_current_gameweek(bootstrap_data):
-    """
-    Get current gameweek from bootstrap data.
-    Args:
-        bootstrap_data: json of all the FPL bootstrap data (fetch_bootstrap_data)
-    Returns:
-        game week: num of actual game week or 1 if not found
-    """
-    for event in bootstrap_data["events"]:
+def gameweeks(bootstrap_data: dict) -> tuple[tuple[int, ...], dict]:
+    """Find up to two closed rounds to check for picks, and the upcoming target."""
+    events = bootstrap_data["events"]
+    now = time.time()
+    closed = []
+    upcoming = []
+    for event in events:
+        deadline = event.get("deadline_time_epoch")
+        known_deadline = type(deadline) is int and deadline > 0
+        if event.get("finished") or (known_deadline and deadline <= now):
+            closed.append(event["id"])
+            continue
         if event.get("is_current"):
-            return event["id"]
-    return 1  # Default to GW1 if no current GW found
+            if not known_deadline:
+                closed.append(event["id"])
+            continue
+        if event.get("is_next") or known_deadline:
+            upcoming.append(event)
 
-
-def get_next_gameweek_event(bootstrap_data):
-    """
-    Get next gameweek event object from bootstrap data.
-    Args:
-        bootstrap_data: json of all the FPL bootstrap data (fetch_bootstrap_data)
-    Returns:
-        dict: next gameweek event data
-    """
-    events = bootstrap_data.get("events", [])
-
-    for event in events:
-        if event.get("is_next"):
-            return event
-
-    current_gw = get_current_gameweek(bootstrap_data)
-    for event in events:
-        if event.get("id") == current_gw + 1:
-            return event
-
-    for event in events:
-        if not event.get("finished"):
-            return event
-
-    return {"id": current_gw}
+    picks_weeks = tuple(sorted(closed, reverse=True)[:2])
+    candidates = [
+        event for event in upcoming if not picks_weeks or event["id"] > picks_weeks[0]
+    ]
+    flagged = [event for event in candidates if event.get("is_next")]
+    if flagged:
+        return picks_weeks, flagged[0] if len(flagged) == 1 else {}
+    return picks_weeks, min(candidates, key=lambda event: event["id"], default={})
 
 
 class PublicSquadError(Exception):
     """A safe error for public squad lookup."""
 
 
+class PublicPicksNotFound(PublicSquadError):
+    """FPL has no public picks at the requested entry and round."""
+
+
 def fetch_public_snapshot(entry_id: int, gameweek: int) -> SquadSnapshot:
     """Read the entry's public deadline picks for the given gameweek."""
     base_url = "https://fantasy.premierleague.com/api/entry"
     squad_url = f"{base_url}/{entry_id}/event/{gameweek}/picks/"
+    unavailable = (
+        "Could not read public deadline picks. Check the Team ID and "
+        "that the gameweek deadline has passed."
+    )
     try:
         response = requests.get(squad_url, timeout=15)
+        if response.status_code == 404:
+            raise PublicPicksNotFound(unavailable)
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict):
@@ -252,7 +287,4 @@ def fetch_public_snapshot(entry_id: int, gameweek: int) -> SquadSnapshot:
             "Lineup unavailable: FPL returned incomplete or invalid public picks."
         ) from None
     except (requests.RequestException, ValueError):
-        raise PublicSquadError(
-            "Could not read public deadline picks. Check the Team ID and "
-            "that the gameweek deadline has passed."
-        ) from None
+        raise PublicSquadError(unavailable) from None

@@ -8,6 +8,11 @@ docs/
 !.github/workflows/*.yaml
 .DS_Store
 test_runs/
+tests/
+requirements-test.txt
+design/
+Example_GW_report.txt
+Example_Wildcard_report.txt
 .env
 .env_local
 .env_server
@@ -15,8 +20,6 @@ test_runs/
 reports/
 # Keep old SQLite credentials out of Docker images after switching to Atlas.
 account-data/
-design/.auth_flow.json
-design/.auth_tokens.json
 __pycache__/
 *.pyc
 *.pyo

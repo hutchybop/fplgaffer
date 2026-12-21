@@ -2,6 +2,14 @@
 
 from typing import Optional, Tuple
 
+PUBLIC_REPORT_SOURCE = "Source: Public Team ID (deadline picks)"
+WILDCARD_TITLES = {
+    "GKP": "TOP GOALKEEPERS",
+    "DEF": "TOP DEFENDERS",
+    "MID": "TOP MIDFIELDERS",
+    "FWD": "TOP FORWARDS",
+}
+
 
 def extract_section(
     content: str,

@@ -4,39 +4,21 @@
 
 ---
 
-## ⚽ Transfer Mode
+## ⚽ Analysis and report history
 
-✅ **Rate All FPL Players**  
-- Computes a normalized performance rating (0–100) for every player in the FPL database.
-- Uses RobustScaler from Scikit-Learn to do this.     
+- **Transfer Mode:** Review player ratings and hypothetical replacements for up
+  to 11 projected starters. Public Team ID uses deadline picks. A connected
+  account adds a recommended starting XI and bench, free and paid transfer
+  comparisons, and chip advice.
+- **Wildcard Mode:** Choose a manual budget or compare the current live squad
+  with a ratings-based pick and a rest-of-season rebuild. The optimizer selects
+  the squad; optional AI explains the locally computed options.
 
-✅ **Display Current Team**  
-- Fetches your FPL team and prints it in an easy-to-read table view.
-
-✅ **Suggest Best Replacements**  
-- For a user-specified number of team players (up to 15), suggests **4 top replacements** based on normalized ratings and stats.  
-
-✅ **AI Transfer Recommendations (Optional)**  
-- Uses configurable **OpenCode Zen** models to provide transfer advice based on player data and team balance.
-
-✅ **Game Week report text file creatation**  
-- As well as printing to the terminal, a game week report is created in the current directory. (See included Example_GW_report.txt) 
-
----
-
-## ⚽ Wildcard Mode
-
-✅ **Rate All FPL Players**  
-- Computes a normalized performance rating (0–100) for every player in the FPL database.  
-
-✅ **Display Top players**  
-- Fetches the top FPL players in each position and prints it in an easy-to-read table view. 
-
-✅ **AI Wildcard Recommendations (Optional)**  
-- Uses a deterministic optimizer to select the best valid squad within constraints, then uses configurable **OpenCode Zen** models to explain picks, alternatives, and risks.
-
-✅ **Wildcard report text file creatation**  
-- As well as printing to the terminal, a Wildcard report is created in the current directory. (See included Example_Wildcard_report.txt) 
+Ratings use scikit-learn's `QuantileTransformer`. Reports are saved as text
+under `reports/`. Use **Report History** to reopen or delete them. The history
+shows the newest reports first, and repeat runs create separate files. See the
+archived [transfer](Example_GW_report.txt) and [Wildcard](Example_Wildcard_report.txt)
+examples for the original report format.
 
 ---
 
@@ -49,38 +31,39 @@ cd FPLGaffer
 ```
 
 ### 2. Create a Virtual Environment
+Use Python 3.11, the same version as the Docker image.
+
 ```bash
-python3 -m venv .venv
+python3.11 -m venv .venv
 source .venv/bin/activate
 ```
 
 ### 3. Install Dependencies
 ```bash
-# Update required global packages (recommended)
-pip install --upgrade pip setuptools wheel
-# Installed required app packages
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
 For tests, install `requirements-test.txt` and run `python -m pytest tests/`.
 The tests use an in-memory MongoDB mock and do not need an Atlas connection.
+The tagged Docker release runs this suite before publishing.
 
 ### 4. Create a `.env` File
 
-To Create a `.env` copy the included `.env_example` file and fill in the required keys:
+Copy `.env_example` to `.env` and set any optional values you want to use:
 
 ```bash
 cp .env_example .env
 ```
 
 ```bash
-FPL_TEAM_ID=YOUR_FPL_TEAM_ID
-ZEN_API_KEY=YOUR_ZEN_API_KEY
+FPL_TEAM_ID=
+ZEN_API_KEY=
 AI_MODEL=gpt-5.4
 ```
 
-`ZEN_API_KEY` is optional. If omitted, AI features are disabled and core analysis still works.
-Wildcard optimization still runs without AI key.
+`FPL_TEAM_ID` is only a fallback when a public Team ID isn't entered in the
+form. Leave `ZEN_API_KEY` blank to disable AI; core analysis and Wildcard
+optimization still run.
 
 ---
 
@@ -109,6 +92,16 @@ python3 web.py
 ```
 
 Then open `http://localhost:3006` and choose Transfer or Wildcard mode in the UI.
+The local server binds to loopback by default. `HOST` and `PORT` can override
+its address. Debug mode is off by default; `FLASK_DEBUG=1` opts in for local
+development when the connected-account feature is disabled.
+
+For Docker, see [`docker-compose-example.yml`](docker-compose-example.yml).
+The image serves the app on port 3006 with Gunicorn and exposes `/health` for
+container checks. Keep the `./reports:/app/reports` mount writable by the
+non-root app user. The filesystem backing the mount must support hard links for
+atomic report publication. A stable `SECRET_KEY` keeps sessions valid across
+restarts; without one, public-only sessions use a key generated at startup.
 
 ### Optional: connect a Premier League account
 
@@ -186,8 +179,8 @@ To check the deployment:
 
 Weekly analysis defaults to **Live account** when connected. It reads the
 editable squad again for each report and compares holding with
-[free transfer bundles](docs/FREE_TRANSFERS.md) when the remaining allowance,
-bank and sale prices are known. The weekly report also shows
+[free and paid transfer bundles](docs/FREE_TRANSFERS.md) when eligibility and
+finances can be verified. The weekly report also shows
 [chip availability, scores and play/hold rationale](docs/CHIP_ADVICE.md),
 including Free Hit and Wildcard scenarios when the inputs are sufficient.
 Live reports stay in the app's private report
@@ -202,8 +195,8 @@ Choose **Public Team ID** for deadline picks and hypothetical individual
 replacements, with an explicit ID or the configured `FPL_TEAM_ID`. Public
 reports show the snapshot details, your team, the requested replacement
 options and the AI recommendation when available.
-If live access fails, the app offers **Run with public snapshot**. Manual
-Wildcard requires only a budget.
+If live access fails, the app offers **Run with public snapshot** for transfers
+or **Run with manual budget** for Wildcard.
 
 #### Renewal and reconnect
 
@@ -259,9 +252,11 @@ refresh lifetime or perpetual session is guaranteed.
 
 ---
 
-## 🧩 Example Output (Transfer Mode)
+## 🧩 Archived transfer example
 
-Examples of both Transfer and Wildcard mode outputs are also avaiable in the provided files.
+This example shows the original transfer report format. Current reports label
+the squad source and target gameweek, and their sections depend on the options
+selected in the app.
 
 ```
 ============================================================
@@ -346,18 +341,14 @@ strong Liverpool support.
 
 ---
 
-## 🧭 Future Plans
-
-- 🌐 **Web-based Interface:** Interactive GUI for easier team management.  
-
----
-
 ## 🧰 Tech Stack
 
-- **Python 3**
+- **Python 3.11 / Flask / Gunicorn**
+- **scikit-learn** for player ratings and **PuLP/CBC** for Wildcard optimization
+- **MongoDB Atlas** for the optional connected-account store
 - **OpenCode Zen API**
 - **dotenv** for environment management
-- **PrettyTable / tabulate** for clean console output
+- **tabulate** for text report tables
 - **requests / FPL API** for player and team data
 
 ---
@@ -373,6 +364,8 @@ Data sourced from the [Official Fantasy Premier League API](https://fantasy.prem
 
 Pull requests and feature suggestions are welcome!  
 If you’ve got ideas for improvements or new AI features, open an issue on GitHub.
+See the [architecture reference](docs/ARCHITECTURE_REFERENCE.md) for the code
+layout and [development guide](docs/AGENTS.md) for local validation.
 
 ---
 
