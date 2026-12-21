@@ -1,4 +1,5 @@
 from collections import Counter
+from math import isfinite
 from typing import Optional, Tuple, Union
 
 from models.lineup import MIN_STARTERS, SQUAD_COUNTS
@@ -21,12 +22,13 @@ except Exception:
     HAS_PULP = False
 
 
-def _safe_float(value):
+def _safe_float(value: object) -> float:
     """Convert value to float safely."""
     try:
-        return float(value)
-    except Exception:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return 0.0
+    return number if isfinite(number) else 0.0
 
 
 def _objective_score(player):

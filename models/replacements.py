@@ -1,28 +1,6 @@
 from typing import Collection
 
 
-def find_replacements(player, bank, sorted_players, current_team, num_replacements=4):
-    """
-    Find replacement candidates for a player.
-    Args:
-        player: dict of player to replace
-        bank: current team bank in millions
-        sorted_players: dict of players per position (sort_players)
-        current_team: list of current team player dicts
-        num_replacements: num of number of replacements to give (default = 4)
-    Returns:
-        list: replacement player dicts up to num_replacements
-    """
-    budget = round((bank + player.get("now_cost(m)", 0)) * 10)
-    return find_affordable_replacements(
-        player,
-        budget,
-        sorted_players,
-        {p["id"] for p in current_team},
-        num_replacements,
-    )
-
-
 def find_affordable_replacements(
     player: dict,
     budget: int,

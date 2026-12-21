@@ -9,7 +9,7 @@ from statistics import mean
 import numpy as np
 
 from config import constants, settings
-from design.ep_next_backtest import (
+from design.backtests.ep_next_backtest import (
     API,
     DEFAULT_OUTPUT,
     load_json,

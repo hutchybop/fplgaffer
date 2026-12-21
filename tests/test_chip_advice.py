@@ -12,7 +12,7 @@ from pymongo.collection import Collection
 
 import test_fpl_account as account_fixtures
 import web
-from ai import chip_explanation
+from ai import ai_advisor, chip_explanation, live_commentary
 from models import chip_advice, free_transfers, lineup
 from models.squad_snapshot import SquadSnapshot
 from test_fpl_account import (
@@ -206,7 +206,7 @@ def test_baseline_chip_points_with_double_blank_and_uncertain_captain() -> None:
         output,
         tuple(results.values()),
         names,
-        web.live_commentary.Commentary(failure="The AI provider timed out."),
+        live_commentary.Commentary(failure="The AI provider timed out."),
         captain_id=baseline.captain_id,
     )
     section, _ = chip_report.extract_chips(output.getvalue())
@@ -254,7 +254,7 @@ def test_free_hit_details_and_commentary_order(
         output,
         (assessment,),
         {1: "Old player", 2: "New player"},
-        web.live_commentary.Commentary(
+        live_commentary.Commentary(
             observations=(("freehit", "Free Hit: Example observation."),)
         ),
         squad_ids=(1,),
@@ -284,7 +284,7 @@ def test_no_available_chips_has_no_usage_or_comparison_notes() -> None:
             ),
         ),
         {},
-        web.live_commentary.Commentary(failure="The AI provider timed out."),
+        live_commentary.Commentary(failure="The AI provider timed out."),
     )
     section, _ = chip_report.extract_chips(output.getvalue())
     assert section["notes"] == [
@@ -378,7 +378,7 @@ def test_rejects_bad_chip_ai(monkeypatch: pytest.MonkeyPatch, reply: str) -> Non
     provider = Mock(return_value=reply)
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
     monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
-    monkeypatch.setattr(web.ai_advisor, "request_ai_text", provider)
+    monkeypatch.setattr(ai_advisor, "request_ai_text", provider)
     comment = chip_explanation.explain(tuple(results.values()))
     report = comment.render("Bench Boost: Hold")
     assert "AI note" not in report
@@ -484,7 +484,7 @@ def test_connected_weekly_refresh_fallback_history_and_reconnect(
     invalid_ai = Mock(return_value="unvalidated provider response")
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
     monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
-    monkeypatch.setattr(web.ai_advisor, "request_ai_text", invalid_ai)
+    monkeypatch.setattr(ai_advisor, "request_ai_text", invalid_ai)
     _, reconnected = report("live")
     assert "Live account (editable squad)" in reconnected
     assert "Suggested permanent squad rebuild:" in reconnected

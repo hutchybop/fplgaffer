@@ -6,12 +6,13 @@ from typing import Optional
 from unittest.mock import Mock
 
 import httpx
+import numpy as np
 import pytest
 import requests
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 import web
-from ai import paid_transfer_advice
+from ai import ai_advisor, free_transfer_advice, paid_transfer_advice
 from models import free_transfers, lineup
 from models.squad_snapshot import SquadSnapshot
 from test_chip_advice import chip_row
@@ -220,6 +221,10 @@ def test_live_report_preserves_commentary_and_numbers_across_ai_outcomes(
 ) -> None:
     client = web.app.test_client()
     chosen_facts = ("save_transfer", "one_week_charge", "bboost")
+    # Keep the ratings' random tie-breaking fixed across repeated reports.
+    monkeypatch.setattr(
+        np.random, "normal", lambda *args: np.random.default_rng(0).normal(*args)
+    )
 
     def reply(*, input: list, **kwargs: object) -> Mock:
         # GPT-6.2 rejects custom sampling parameters before reading the prompt.
@@ -266,6 +271,8 @@ def test_live_report_preserves_commentary_and_numbers_across_ai_outcomes(
 
     mock_report.side_effect = reply
     html, stable = generate()
+    assert "\t5.00\t" in stable
+    assert "(ep_next)" not in stable and "(ep_next)" not in html
     assert "The AI provider rejected the request (HTTP 400)." not in html
     assert re.search(
         r"<strong>AI Recommendation:</strong></p>\s*[^<]*<p [^>]+>Hold", html
@@ -365,7 +372,7 @@ def test_zero_free_transfers_skip_free_advice_and_keep_paid_independent(
     monkeypatch.setattr(requests, "request", upstream)
     monkeypatch.setattr(requests, "get", lambda url, **kw: upstream("GET", url, **kw))
     free_ai = Mock()
-    monkeypatch.setattr(web.free_transfer_advice, "explain", free_ai)
+    monkeypatch.setattr(free_transfer_advice, "explain", free_ai)
     search = Mock(wraps=free_transfers._search)
     monkeypatch.setattr(free_transfers, "_search", search)
     mock_report.return_value = Mock(
@@ -408,6 +415,7 @@ def test_legacy_report_hides_retired_previews_and_compare_toggles(
     html = web.app.test_client().get(f"/report/{path.name}").text
     for text in ("Starting XI", "FT-1-1", "Hit-2-1", "Bench Boost"):
         assert text in html
+    assert "<th>Role</th>" in html and "<td>Captain</td>" in html
     for text in ("preview", "Compare options", "Projected points account"):
         assert text not in html
     mock_report.assert_not_called()
@@ -433,7 +441,7 @@ def test_ai_cannot_endorse_unvalidated_or_nonpositive_hits(
             {"pick": selection, "observations": ["one_week_charge"]}
         )
     )
-    monkeypatch.setattr(web.ai_advisor, "request_ai_text", mock)
+    monkeypatch.setattr(ai_advisor, "request_ai_text", mock)
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
     monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
     comment = paid_transfer_advice.explain(paid, TARGET["id"], names)
@@ -458,7 +466,7 @@ def test_positive_one_week_hit_can_be_recommended(
             }
         )
     )
-    monkeypatch.setattr(web.ai_advisor, "request_ai_text", request)
+    monkeypatch.setattr(ai_advisor, "request_ai_text", request)
     monkeypatch.setattr(web.settings, "ai_client", lambda: (True, Mock()))
     monkeypatch.setattr(web.constants, "AI_MODEL", "gpt-test")
     comment = paid_transfer_advice.explain(paid, TARGET["id"], names)

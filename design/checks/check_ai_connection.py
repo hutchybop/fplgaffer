@@ -1,7 +1,7 @@
 """Make a small live request to the configured OpenCode Zen model.
 
 Run from the repository root with:
-    python design/check_ai_connection.py
+    python design/checks/check_ai_connection.py
 """
 
 import os
@@ -12,7 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 BASE_URL = "https://opencode.ai/zen/v1"
 TEST_PROMPT = "Reply with exactly: FPLGaffer AI connection works."
 

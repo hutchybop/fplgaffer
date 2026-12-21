@@ -4,10 +4,8 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
-from config.constants import POS_MAP
+from config.constants import FINAL_GAMEWEEK, POS_MAP
 from models.lineup import PlayerProjection, _appearance, _number
-
-FINAL_GAMEWEEK = 38
 
 
 class ForecastUnavailable(ValueError):
@@ -21,6 +19,18 @@ class Schedule:
     played: Counter
 
 
+def complete_fixture_inventory(teams: set, fixtures: list) -> bool:
+    """Check that the feed includes every ordered home-away pairing."""
+    expected = {(home, away) for home in teams for away in teams if home != away}
+    actual = [(f.get("team_h"), f.get("team_a")) for f in fixtures]
+    return (
+        len(teams) == 20
+        and len(actual) == len(expected)
+        and all(type(club) is int for match in actual for club in match)
+        and set(actual) == expected
+    )
+
+
 def season_schedule(target: int, bootstrap: dict, fixtures: list) -> Schedule:
     """Verify the season fixture inventory before assigning zero for a blank."""
     weeks = tuple(range(target, FINAL_GAMEWEEK + 1))
@@ -28,14 +38,7 @@ def season_schedule(target: int, bootstrap: dict, fixtures: list) -> Schedule:
         raise ForecastUnavailable("The remaining gameweeks are missing from FPL.")
 
     teams = {team["id"] for team in bootstrap["teams"]}
-    pairs = {(home, away) for home in teams for away in teams if home != away}
-    actual = [(f.get("team_h"), f.get("team_a")) for f in fixtures]
-    if (
-        len(teams) != 20
-        or len(actual) != len(pairs)
-        or any(type(club) is not int for match in actual for club in match)
-        or set(actual) != pairs
-    ):
+    if not complete_fixture_inventory(teams, fixtures):
         raise ForecastUnavailable(
             "The season fixture list is incomplete; blanks cannot be verified."
         )

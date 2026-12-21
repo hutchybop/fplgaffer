@@ -1,189 +1,42 @@
-# Agent Guidelines for FPLGaffer
+# FPLGaffer development guide
 
-This file provides guidelines for agentic coding agents operating in this repository.
+## Run and validate
 
----
-
-## Build, Lint, Test Commands
+Use Python 3.11 from the repository root. The app runs with `python web.py`
+locally and `web:app` under Gunicorn in Docker.
 
 ```bash
-# Build package
-python -m build
-
-# Lint (flake8 configured in .flake8)
-flake8 .
-
-# Format code
-black .
-
-# Run all tests
-pytest tests/
-
-# Run single test
-pytest tests/test_specific.py::test_function
-
-# Install dev dependencies
-pip install -r requirements.txt black flake8 pytest
+python -m pip install -r requirements-test.txt
+python -m pytest tests/
+python -m pytest tests/test_lineup.py
 ```
 
-Note: No test suite currently exists in `tests/`. Create tests when adding new features.
+The test requirements include the application dependencies. Tests use synthetic
+FPL responses, mocked AI, and an in-memory MongoDB mock. The tagged Docker
+release runs the suite on Python 3.11 before publishing. There is no separate
+Python package build.
 
----
+With Black and Flake8 installed, check touched Python files with
+`black --check <paths>` and `flake8 <paths>`. Follow the existing 88-column
+formatting, absolute imports, and stdlib → third-party → project import order.
+Type parameters and return values on new or changed module interfaces.
 
-## Code Style Guidelines
+## Where to work
 
-### Imports
-- Order: stdlib → third-party → local (separated by blank lines)
-- Use absolute imports: `from config import constants` (not `from .config import ...`)
-- Group within category, alphabetically sorted
-
-### Formatting
-- **Tool**: black
-- **Line length**: 88 characters
-- **Target**: Python 3.8+
-- Black config in `pyproject.toml`
-
-### Type Hints
-- Use for all function parameters and return values
-- Use built-in types (`list`, `dict`) or typing module (`List`, `Dict` for Python <3.9)
-- Example: `def compute_ml_ratings(players: list[dict], attribute_weights: dict, mode: str = "wildcard") -> list[dict]:`
-
-### Naming Conventions
-- Variables/functions: `snake_case`
-- Classes: `PascalCase`
-- Constants: `UPPER_SNAKE_CASE`
-- Private functions: prefix with `_`
-
-### Docstrings
-- Use triple quotes `"""..."""`
-- Include `Args:`, `Returns:` sections for functions
-- Keep brief but descriptive
-
-### Error Handling
-- Use exceptions, not return codes
-- Use `sys.exit(1)` for fatal errors (e.g., missing required config)
-- Use `response.raise_for_status()` for HTTP errors
-- Catch specific exceptions when needed
-
----
-
-## Project Structure
-
-```
-fplgaffer/
-├── web.py              # Flask web application
-├── config/
-│   ├── constants.py    # Global constants, API URLs, weights
-│   └── settings.py     # Settings, API clients, data fetching
-├── models/
-│   ├── ratings.py      # ML-based player ratings
-│   ├── replacements.py # Replacement suggestions logic
-│   ├── sort.py         # Player sorting utilities
-│   └── wildcard_optimizer.py # Deterministic wildcard optimizer
-├── utils/
-│   ├── file_handlers.py # File I/O, output tee
-│   ├── format_date.py   # Date formatting
-│   └── print_output.py  # Console output formatting
-├── ai/
-│   ├── ai_prompt.py    # Prompt templates
-│   ├── ai_advisor.py   # AI API integration
-│   └── wildcard_validator.py # Wildcard validation helpers
-├── modes/
-│   ├── transfer_mode.py  # Transfer mode logic
-│   └── wildcard_mode.py  # Wildcard mode logic
-├── templates/           # HTML templates (Flask)
-├── static/              # CSS/static files
-└── docs/                # Documentation
-```
-
-### Key Files
-- **Entry Point**: `web.py` (Flask app)
-- **Configuration**: `config/constants.py` (weights, URLs), `config/settings.py` (validation, API setup)
-- **Core Logic**: `models/ratings.py` (rating algorithm), `modes/*.py` (strategy modes)
-
----
-
-## Dependencies
-
-### Core
-- `requests` - HTTP client for FPL API
-- `openai` - AI API client (OpenCode Zen)
-- `python-dotenv` - Environment variable loading
-- `tabulate` - Table formatting
-
-### Data Processing
-- `pandas` - DataFrame operations
-- `numpy` - Numerical computations
-- `scikit-learn` - QuantileTransformer for ratings
-- `pulp` - ILP solver for wildcard optimization
-
-### Web
-- `flask` - Web framework
-- `gunicorn` - WSGI server
-
-### Development
-- `black` - Code formatting
-- `flake8` - Linting
-- `pytest` - Testing
-- `setuptools`, `wheel` - Packaging
-
----
-
-## Environment Variables
-
-Create a `.env` file based on `.env_example`:
-
-```
-FPL_TEAM_ID=YOUR_FPL_TEAM_ID
-ZEN_API_KEY=YOUR_ZEN_API_KEY                # Optional
-AI_MODEL=gpt-5.4                            # Optional, default in constants.py
-```
-
-- If no Zen key is provided, AI features are disabled
-
----
-
-## Testing Guidelines
-
-- Test files go in `tests/` directory
-- Naming: `test_*.py`
-- Use pytest fixtures for common setup
-- Mock external APIs (FPL API, Zen AI) in tests
-- Test both success and error paths
-- Run lint/format before committing
-
----
-
-## Common Patterns
-
-### Fetching FPL Data
-```python
-response = requests.get(constants.BOOTSTRAP_URL)
-response.raise_for_status()
-data = response.json()
-```
-
-### Player Rating Computation
-```python
-players = ratings.compute_ml_ratings(players, weights, mode_name)
-```
-
-### AI Integration
-```python
-client = OpenAI(base_url=constants.AI_BASE_URL, api_key=constants.ZEN_API_KEY)
-response = client.chat.completions.create(model=model, messages=[...])
-```
-
----
-
-## Lint/Format Before Committing
-
-Always run before committing:
-```bash
-flake8 . && black .
-```
-
-If tests exist:
-```bash
-pytest tests/ && flake8 . && black .
-```
+- **Routes and forms:** `web.py`, `templates/`, `config/forms.py`. Put analysis in
+  `analysis/` and use POST with a session token for account actions and report
+  deletion.
+- **FPL data and accounts:** `config/settings.py`, `config/fpl_account.py`,
+  `config/account_views.py`, and `models/squad_snapshot.py`. Keep requests
+  bounded, preserve unknown finance and schedule fields, and distinguish public
+  deadline picks from the live editable squad and the recommendation deadline.
+- **Recommendations:** `models/` and `analysis/`. Preserve the baseline starting
+  XI as the only weekly sale pool. Keep calculations independent of AI. Read
+  the [architecture reference](ARCHITECTURE_REFERENCE.md) for mode-specific rules.
+- **Report compatibility:** `utils/report_store.py`, `utils/report_view.py`, and
+  the report section helpers. Preserve existing file names and test that archived
+  reports still open when changing writers or parsers.
+- **Deployment:** [README setup and connected-account checks](../readme.md#optional-connect-a-premier-league-account),
+  `Dockerfile`, and `docker-compose-example.yml`. Keep account credentials,
+  callback URLs, and private payloads out of logs, reports, AI inputs, and
+  fixtures. `design/` holds standalone tools and replay inputs.

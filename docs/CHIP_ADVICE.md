@@ -5,8 +5,8 @@ the target gameweek, recommended XI and bench, free and paid transfer
 comparisons, then **Chip advice**. Chip squads are separate scenarios. The app
 never submits lineups, transfers or chips to FPL. **Public Team ID** still
 works for deadline picks and omits the **Chip advice** section.
-**Wildcard Mode (Long Term)** still builds a standalone squad from a manual
-budget without an account or Team ID.
+**Wildcard Mode (Long Term)** separately offers a standalone manual-budget
+squad and a [live rest-of-season comparison](LIVE_WILDCARD.md).
 
 ## Status and timing
 
@@ -51,8 +51,9 @@ of GW20's chip.
 
 The chip model uses the [lineup projection policy](LINEUP.md): `ep_next` when
 available for the target week (already a gameweek total), otherwise per-fixture
-form or points per game. Blank teams get zero and multiple fixtures scale the
-per-fixture fallback. Projections are discounted for appearance uncertainty.
+form or points per game. Confirmed blanks get zero and known multiple fixtures
+scale the per-fixture fallback. Projections are discounted for appearance
+uncertainty.
 Later weeks reuse current availability status and per-fixture form or points
 per game; future recovery dates, price changes, fixture difficulty and future
 transfers are not modeled. Bench Boost's estimated normal cover uses the

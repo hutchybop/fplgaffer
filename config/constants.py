@@ -3,6 +3,7 @@ import os
 # --- Global Constants ---
 BOOTSTRAP_URL = "https://fantasy.premierleague.com/api/bootstrap-static/"
 FIXTURE_URL = "https://fantasy.premierleague.com/api/fixtures/"
+FINAL_GAMEWEEK = 38
 POS_MAP = {1: "GKP", 2: "DEF", 3: "MID", 4: "FWD"}
 STATUS_MAP = {
     "a": "available",
@@ -19,7 +20,6 @@ TEAM_ID = os.getenv("FPL_TEAM_ID")
 ZEN_API_KEY = os.getenv("ZEN_API_KEY")
 AI_BASE_URL = "https://opencode.ai/zen/v1"
 AI_MODEL = os.getenv("AI_MODEL", "gpt-5.4")
-AI_PROMPT = ""
 WILDCARD_MIN_SPEND_GAP = 2.0
 WILDCARD_POOL_GKP = 10
 WILDCARD_POOL_DEF = 30

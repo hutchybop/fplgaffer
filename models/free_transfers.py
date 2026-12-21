@@ -265,6 +265,7 @@ def plan_weekly_transfers(
     fixtures: Iterable[dict],
     *,
     include_paid: bool = True,
+    confirm_blanks: bool = True,
 ) -> Tuple[FreeTransferPlan, Optional[PaidTransferPlan]]:
     """Compare free and paid options for the upcoming gameweek."""
     allowance = free_allowance(snapshot, target_event)
@@ -300,7 +301,9 @@ def plan_weekly_transfers(
     notice = ""
     if max_moves:
         players = {player["id"]: player for player in elements}
-        projections = lineup.project_players(players.values(), target_event, fixtures)
+        projections = lineup.project_players(
+            players.values(), target_event, fixtures, confirm_blanks=confirm_blanks
+        )
         bundles, notice = _legal_bundles(
             snapshot, baseline, players, projections, max_moves, free_moves
         )

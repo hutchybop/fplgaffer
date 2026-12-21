@@ -1,9 +1,18 @@
+import logging
 import re
 import textwrap
 
 from openai import OpenAI
 
 from config import constants
+
+logger = logging.getLogger(__name__)
+
+
+def model_label(api_key_available: bool) -> str:
+    if not api_key_available:
+        return "disabled (no API key)"
+    return (constants.AI_MODEL or "").strip() or "unconfigured"
 
 
 def _extract_responses_text(resp):
@@ -75,11 +84,12 @@ def ai_fpl_helper(prompt, SYSTEM_PROMPT, client, API_KEY):
         raw = request_ai_text(prompt, SYSTEM_PROMPT, client, model)
         if not raw:
             return "AI Error: Empty response from AI provider."
-    except Exception as e:
-        return f"AI Error: {e}\nDo you have VPN on..."
+    except Exception as error:
+        logger.warning("AI explanation request failed (%s)", type(error).__name__)
+        return "AI Error: Analysis explanation unavailable."
 
     cleaned = strip_thinking(raw)
-    # Preserve strict JSON-like outputs (used by wildcard validation).
+    # Preserve JSON selections for public transfer commentary.
     if cleaned.startswith("{") or cleaned.startswith("["):
         return cleaned
 

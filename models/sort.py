@@ -15,17 +15,20 @@ def sort_players(players):
     """
     positions = {"GKP": [], "DEF": [], "MID": [], "FWD": []}
     for p in players:
-        pos_key = constants.POS_MAP.get(p.get("element_type"))
-        if pos_key not in positions:
+        element_type = p.get("element_type")
+        if type(element_type) is not int or element_type not in constants.POS_MAP:
             continue  # skip unknown element types
+        pos_key = constants.POS_MAP[element_type]
         player = p.copy()  # avoid mutating the original dict
         # Defining the new key values
-        now_cost = round(player.get("now_cost", 0) / 10, 1)
+        now_cost = player.get("now_cost")
         team_fix_dif = round(player.get("team_fix_dif", 0), 2)
-        status = constants.STATUS_MAP.get(player.get("status", "a"), "available")
+        status = constants.STATUS_MAP.get(str(player.get("status", "a")), "available")
         # Apply transformations
         player["pos"] = pos_key
-        player["now_cost(m)"] = now_cost
+        player["now_cost(m)"] = (
+            round(now_cost / 10, 1) if now_cost is not None else None
+        )
         player["team_fix_dif"] = team_fix_dif
         player["status"] = status
         # Remove unwanted keys
