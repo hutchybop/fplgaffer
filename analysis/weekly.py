@@ -49,9 +49,7 @@ def build_report(
     write("Report details:")
     write(f"Target gameweek: GW {target_gw}")
     if live:
-        bank = (
-            f"£{snapshot.bank / 10:.1f}m" if snapshot.bank is not None else "Unknown"
-        )
+        bank = f"£{snapshot.bank / 10:.1f}m" if snapshot.bank is not None else "Unknown"
         remaining = free_transfers.free_allowance(snapshot, target_event).remaining
         allowance = remaining if remaining is not None else "Unknown"
         write("Source: Live account (editable squad)")
