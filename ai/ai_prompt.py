@@ -84,15 +84,13 @@ def ai_wildcard_prompt(total_team_cost):
     return wildcard_prompt
 
 
-def ai_wildcard_explain_prompt(total_team_cost):
+def ai_wildcard_explain_prompt():
     """
     Generate AI prompt for explaining optimizer-selected wildcard squad.
-    Args:
-        total_team_cost: float representing maximum team budget
     Returns:
         str: formatted prompt for wildcard explanation output
     """
-    wildcard_explain_prompt = f"""
+    wildcard_explain_prompt = """
         You are an expert Fantasy Premier League analyst.
         You will receive a JSON payload containing:
         - the optimizer-selected wildcard squad (already valid)
@@ -100,14 +98,16 @@ def ai_wildcard_explain_prompt(total_team_cost):
         - top excluded candidates
 
         Your task:
-        - Briefly explain why this squad is strong within the
-          £{total_team_cost}m budget.
+        - Briefly explain why this squad is strong.
+        - Discuss budget usage only when the payload supplies a budget.
         - Highlight 3-5 key picks based on rating and supporting stats.
         - Suggest up to 2 alternative swaps with trade-offs.
         - Mention notable risks (injury/minutes/fixture uncertainty) if visible in data.
 
         Rules:
         - Do not re-calculate or change the selected squad.
+        - If the budget is omitted or null, prices are public market prices.
+          Do not infer the manager's budget, transfer savings, or affordability.
         - Do not include hidden reasoning tags like <think>.
         - Keep it concise and practical.
 

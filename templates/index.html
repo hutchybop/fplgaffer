@@ -17,14 +17,22 @@
                         <label class="form-label" for="modeSelect">Mode</label>
                         <select name="mode" class="form-select" id="modeSelect" onchange="updateAnalysisFields()">
                             <option value="transfer">Transfer Mode (Weekly)</option>
-                            <option value="wildcard">Wildcard Mode (Long Term)</option>
+                            <option value="wildcard" {% if mode == 'wildcard' %}selected{% endif %}>Wildcard Mode (Long Term)</option>
                         </select>
                     </div>
                     <div class="mb-3" id="replacementsField">
                         <label class="form-label" for="replacementCount">Number of recommended starters to show replacements for (0–11)</label>
                         <input type="number" name="num_replacements" id="replacementCount" class="form-control" value="{{ [num_replacements, 11]|min }}" min="0" max="11">
                     </div>
-                    <div class="mb-3" id="teamCostField" hidden>
+                    <div class="mb-3" id="wildcardSourceField" {% if mode != 'wildcard' %}hidden{% endif %}>
+                        <label class="form-label" for="wildcardSource">Wildcard source</label>
+                        <select name="wildcard_source" id="wildcardSource" class="form-select" onchange="updateAnalysisFields()">
+                            <option value="live" {% if not account.live_available %}disabled{% elif not live_error %}selected{% endif %}>Live account</option>
+                            <option value="manual" {% if live_error or not account.live_available %}selected{% endif %}>Manual budget</option>
+                        </select>
+                        <div class="form-text" id="wildcardLiveHint" hidden>Uses the editable squad, bank and individual selling prices. Advice only.</div>
+                    </div>
+                    <div class="mb-3" id="teamCostField" {% if mode != 'wildcard' %}hidden{% endif %}>
                         <label class="form-label" for="teamCost">Manual Wildcard budget (£m)</label>
                         <input type="number" name="team_cost" id="teamCost" class="form-control" value="100" min="0" max="100" step="0.1">
                         <div class="form-text">No FPL account or Team ID required.</div>
@@ -43,7 +51,9 @@
                         <div class="form-text">Uses deadline picks, the deadline bank, and market-price estimates. Chip availability is unknown.</div>
                     </div>
                     <button type="submit" id="analysisSubmit" class="btn btn-primary btn-lg w-100">
-                        {{ "Run with public snapshot" if live_error else "Run Analysis" }}
+                        {% if live_error and mode == 'wildcard' %}Run with manual budget
+                        {% elif live_error %}Run with public snapshot
+                        {% else %}Run Analysis{% endif %}
                     </button>
                 </form>
             </div>
@@ -94,14 +104,21 @@
 function updateAnalysisFields() {
     const wildcard = document.getElementById('modeSelect').value === 'wildcard';
     const live = document.getElementById('sourceSelect').value === 'live';
+    const liveWildcard = document.getElementById('wildcardSource').value === 'live';
+    const retry = {{ (live_error is not none) | tojson }};
     document.getElementById('replacementsField').hidden = wildcard;
-    document.getElementById('teamCostField').hidden = !wildcard;
+    document.getElementById('wildcardSourceField').hidden = !wildcard;
+    document.getElementById('wildcardLiveHint').hidden = !liveWildcard;
+    document.getElementById('teamCostField').hidden = !wildcard || liveWildcard;
+    document.getElementById('teamCost').disabled = !wildcard || liveWildcard;
     document.getElementById('sourceField').hidden = wildcard;
     document.getElementById('entryField').hidden = wildcard || live;
+    document.getElementById('teamId').disabled = wildcard || live;
     document.getElementById('liveSourceHint').hidden = !live;
-    document.getElementById('analysisSubmit').textContent =
-        {{ (live_error is not none) | tojson }} && !wildcard && !live
-            ? 'Run with public snapshot' : 'Run Analysis';
+    let submitLabel = 'Run Analysis';
+    if (retry && wildcard && !liveWildcard) submitLabel = 'Run with manual budget';
+    if (retry && !wildcard && !live) submitLabel = 'Run with public snapshot';
+    document.getElementById('analysisSubmit').textContent = submitLabel;
 }
 updateAnalysisFields();
 </script>

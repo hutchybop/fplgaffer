@@ -6,6 +6,7 @@ from functools import partial
 from io import StringIO
 from typing import Optional
 
+import requests
 from dotenv import load_dotenv
 from flask import (
     Flask,
@@ -36,9 +37,11 @@ from models import (
     chip_advice,
     free_transfers,
     lineup,
+    live_wildcard,
     ratings,
     replacements,
     sort,
+    wildcard_forecast,
     wildcard_optimizer,
 )
 from models.squad_snapshot import SquadSnapshot, format_sync_time
@@ -48,6 +51,7 @@ from utils import (
     format_date,
     free_transfer_report,
     lineup_report,
+    live_wildcard_report,
     print_output,
 )
 
@@ -99,6 +103,14 @@ def format_report_name(filename):
             else f"Transfer Report - GW {gw}"
         )
 
+    live_match = re.fullmatch(
+        r"Live_Wildcard_GW_(\d+)_report(?:_(\d+))?\.txt", filename
+    )
+    if live_match:
+        gw, run = live_match.groups()
+        name = f"Live Wildcard Report - GW {gw}"
+        return f"{name} (Run {run})" if run else name
+
     wildcard_match = re.match(r"^Wildcard_report(?:_(\d+))?\.txt$", filename)
     if wildcard_match:
         run = wildcard_match.group(1)
@@ -117,6 +129,8 @@ def run_analysis(
 ) -> str:
     """Run analysis, persisting the finished report and returning its filename."""
     bootstrap_data = settings.fetch_bootstrap_data()
+    if mode == "wildcard" and source == "live":
+        return _run_live_wildcard(bootstrap_data)
     gw_current = settings.get_current_gameweek(bootstrap_data)
     next_event = settings.get_next_gameweek_event(bootstrap_data)
     target_gw = next_event.get("id", gw_current + 1)
@@ -269,25 +283,7 @@ def run_analysis(
         write(f"{'=' * 60}")
         write(f"Total Team Value: £{team_cost}m\n")
 
-        wildcard_trimmed = {
-            "GKP": sorted_players["GKP"][: constants.WILDCARD_POOL_GKP],
-            "DEF": sorted_players["DEF"][: constants.WILDCARD_POOL_DEF],
-            "MID": sorted_players["MID"][: constants.WILDCARD_POOL_MID],
-            "FWD": sorted_players["FWD"][: constants.WILDCARD_POOL_FWD],
-        }
-
-        positions = [
-            ("TOP GOALKEEPERS", "GKP"),
-            ("TOP DEFENDERS", "DEF"),
-            ("TOP MIDFIELDERS", "MID"),
-            ("TOP FORWARDS", "FWD"),
-        ]
-
-        for title, position in positions:
-            write(f"\n{'=' * 60}")
-            write(title)
-            write(f"{'=' * 60}")
-            print_output.print_players(wildcard_trimmed[position], file=output)
+        wildcard_trimmed = _write_wildcard_tables(output, sorted_players)
 
     if not use_live_account:
         write(f"\n{'=' * 60}")
@@ -332,60 +328,9 @@ def run_analysis(
                     f"{joined_errors}"
                 )
             else:
-                base_output = wildcard_validator.format_validated_wildcard_response(
-                    optimization["squad"],
-                    optimization["total_cost"],
-                    team_cost,
+                ai_response = _wildcard_recommendations(
+                    optimization, team_cost, client if api_available else None
                 )
-                diagnostics = wildcard_optimizer.format_optimizer_diagnostics(
-                    optimization,
-                    team_cost,
-                )
-                ai_response = f"{base_output}\n\nDiagnostics:\n{diagnostics}"
-
-                if api_available and client:
-                    explain_prompt = ai_prompt.ai_wildcard_explain_prompt(team_cost)
-                    explain_payload = {
-                        "budget_limit": team_cost,
-                        "selected_squad": [
-                            {
-                                "id": p.get("id"),
-                                "name": p.get("web_name"),
-                                "team": p.get("team_name"),
-                                "pos": p.get("pos"),
-                                "cost": p.get("now_cost(m)"),
-                                "rating": p.get("rating"),
-                                "form": p.get("form"),
-                                "ep_next": p.get("ep_next"),
-                                "minutes": p.get("minutes"),
-                            }
-                            for p in optimization["squad"]
-                        ],
-                        "diagnostics": {
-                            "total_cost": optimization.get("total_cost"),
-                            "budget_left": optimization.get("budget_left"),
-                            "objective_score": optimization.get("objective_score"),
-                        },
-                        "top_excluded": optimization.get("top_excluded", []),
-                    }
-                    explain_input = json.dumps(
-                        explain_payload,
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                    explanation = ai_advisor.ai_fpl_helper(
-                        explain_input,
-                        explain_prompt,
-                        client,
-                        api_available,
-                    )
-                    if explanation and not explanation.startswith("AI Error:"):
-                        ai_response = f"{ai_response}\n\nAI Notes:\n{explanation}"
-                    else:
-                        ai_response = (
-                            f"{ai_response}\n\nAI Notes:\n"
-                            "AI explanation unavailable for this run."
-                        )
     except Exception:
         ai_response = "AI Error: Analysis explanation unavailable."
 
@@ -395,6 +340,198 @@ def run_analysis(
         write(f"AI Model: {ai_model_label}")
         write(ai_response)
 
+    return _save_report(base_name, output)
+
+
+def _write_wildcard_tables(output: StringIO, sorted_players: dict) -> dict:
+    """Write the same top-player tables for manual-budget and live reports."""
+    titles = {
+        "GKP": "GOALKEEPERS",
+        "DEF": "DEFENDERS",
+        "MID": "MIDFIELDERS",
+        "FWD": "FORWARDS",
+    }
+    trimmed = {}
+    for pos, limit in live_wildcard.POOL_LIMITS.items():
+        trimmed[pos] = sorted_players[pos][:limit]
+        print(f"\n{'=' * 60}\nTOP {titles[pos]}\n{'=' * 60}", file=output)
+        print_output.print_players(trimmed[pos], file=output)
+    return trimmed
+
+
+def _wildcard_recommendations(
+    optimization: dict, budget: float, client, *, live: bool = False
+) -> str:
+    """Render the selected squad and use the same explanation for both modes."""
+    squad = optimization["squad"]
+    base_output = wildcard_validator.format_validated_wildcard_response(
+        squad, optimization["total_cost"], budget
+    )
+    diagnostics = wildcard_optimizer.format_optimizer_diagnostics(optimization, budget)
+    if live:
+        diagnostics += (
+            "\nBudget usage values retained players at their selling prices. "
+            "Individual prices are public market prices."
+        )
+    output = f"{base_output}\n\nDiagnostics:\n{diagnostics}"
+    if client is None:
+        return output
+
+    payload = {
+        "budget_limit": None if live else budget,
+        "selected_squad": [
+            {
+                "id": p.get("id"),
+                "name": p.get("web_name"),
+                "team": p.get("team_name"),
+                "pos": p.get("pos"),
+                "cost": p.get("now_cost(m)"),
+                "rating": p.get("rating"),
+                "form": p.get("form"),
+                "ep_next": p.get("ep_next"),
+                "minutes": p.get("minutes"),
+            }
+            for p in squad
+        ],
+        "diagnostics": {
+            "total_cost": None if live else optimization["total_cost"],
+            "budget_left": None if live else optimization["budget_left"],
+            "objective_score": optimization["objective_score"],
+        },
+        "top_excluded": optimization.get("top_excluded", []),
+    }
+    try:
+        explanation = ai_advisor.ai_fpl_helper(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            ai_prompt.ai_wildcard_explain_prompt(),
+            client.with_options(timeout=8.0, max_retries=0) if live else client,
+            True,
+        )
+    except Exception:
+        explanation = ""
+    if not explanation or explanation.startswith("AI Error:"):
+        explanation = "AI explanation unavailable for this run."
+    return f"{output}\n\nAI Notes:\n{explanation}"
+
+
+def _write_live_wildcard_recommendations(
+    output: StringIO, optimization: dict, budget: float
+) -> None:
+    model = "not used"
+    client = None
+    try:
+        available, configured_client = settings.ai_client()
+        model = get_ai_model_label(available)
+        client = configured_client if available else None
+    except Exception:
+        pass
+    print("\nAI Response", f"AI Model: {model}", sep="\n", file=output)
+    print(
+        _wildcard_recommendations(optimization, budget, client, live=True), file=output
+    )
+
+
+def _run_live_wildcard(bootstrap: dict) -> str:
+    """Use a fresh editable snapshot and never fall back to a public squad."""
+    snapshot = _load_snapshot("live", None, 0)
+    sales = live_wildcard.verify_finances(snapshot)
+    upcoming = [event for event in bootstrap["events"] if event.get("is_next")]
+    event = upcoming[0] if len(upcoming) == 1 else {}
+    target = event.get("id")
+    deadline = event.get("deadline_time_epoch")
+    if (
+        type(target) is not int
+        or not 1 <= target <= wildcard_forecast.FINAL_GAMEWEEK
+        or event.get("is_current")
+        or event.get("finished")
+        or type(deadline) is not int
+        or snapshot.fetched_at >= deadline
+        or snapshot.gameweek not in (None, target)
+    ):
+        raise live_wildcard.LiveWildcardUnavailable(
+            "Could not verify an upcoming deadline for the live squad."
+        )
+
+    schedule = None
+    fixtures = []
+    forecast_notice = ""
+    try:
+        fixtures = settings.fetch_fixture_data()
+        if not isinstance(fixtures, list) or not all(
+            isinstance(f, dict) for f in fixtures
+        ):
+            fixtures = []
+        schedule = wildcard_forecast.season_schedule(target, bootstrap, fixtures)
+    except (requests.RequestException, wildcard_forecast.ForecastUnavailable) as error:
+        reason = (
+            str(error)
+            if isinstance(error, wildcard_forecast.ForecastUnavailable)
+            else "Could not retrieve FPL's fixtures."
+        )
+        forecast_notice = f"Full-season comparison unavailable: {reason}"
+    # The ratings formatter expects fixture difficulty and kickoff fields.
+    rating_fixtures = [
+        f
+        for f in fixtures
+        if {
+            "team_h",
+            "team_a",
+            "finished",
+            "kickoff_time",
+            "team_h_difficulty",
+            "team_a_difficulty",
+        }
+        <= f.keys()
+        and all(
+            type(f[key]) is int for key in ("team_h_difficulty", "team_a_difficulty")
+        )
+    ]
+    players = [
+        p
+        for p in settings.format_all_players(bootstrap, rating_fixtures)
+        if type(p["now_cost"]) is int and p["now_cost"] > 0
+    ]
+    if players:
+        players = ratings.compute_ml_ratings(players, constants.WC_WEIGHTS, "wildcard")
+    sorted_players = sort.sort_players(players)
+    comparison = live_wildcard.compare_squads(
+        snapshot, bootstrap, sorted_players, schedule, forecast_notice=forecast_notice
+    )
+    output = StringIO()
+    money = live_wildcard_report.money
+    total_sales = sum(sales.values())
+    budget = snapshot.bank + total_sales
+    final = wildcard_forecast.FINAL_GAMEWEEK
+    horizon = f"GW {target}" if target == final else f"GW {target}–{final}"
+    horizon_label = (
+        "Horizon" if comparison.hold.points is not None else "Intended horizon"
+    )
+    print(
+        "Report details:",
+        f"Target gameweek: GW {target}",
+        f"{horizon_label}: {horizon}",
+        "Source: Live account (editable squad)",
+        f"Snapshot retrieved: {format_sync_time(snapshot.fetched_at)}",
+        f"Current bank: {money(snapshot.bank)}",
+        f"Total selling prices: {money(total_sales)}",
+        f"Rebuild budget: {money(budget)}",
+        *comparison.notices,
+        "",
+        sep="\n",
+        file=output,
+    )
+    live_wildcard_report.write_comparison(output, sales, bootstrap, comparison)
+    print(f"WILDCARD MODE ({format_date.format_date_with_ordinal()})", file=output)
+    _write_wildcard_tables(output, sorted_players)
+    if comparison.ratings:
+        _write_live_wildcard_recommendations(
+            output, comparison.ratings.optimization, budget / 10
+        )
+    return _save_report(f"Live_Wildcard_GW_{target}_report", output)
+
+
+def _save_report(base_name: str, output: StringIO) -> str:
+    """Publish a new report without overwriting an earlier run."""
     while True:
         filename = file_handlers.get_unique_filename(base_name)
         try:
@@ -601,12 +738,13 @@ def parse_report_content(content):
 
     if is_wildcard:
         # Wildcard mode parsing
-        current_section = {"title": "", "tables": [], "ai_response": ""}
+        table_content, _, ai_response = content.partition("\nAI Response\n")
+        current_section = {"title": "", "tables": []}
         table_data = []
         headers = []
         in_table = False
 
-        for line in lines:
+        for line in table_content.splitlines():
             line_stripped = line.strip()
 
             if not line_stripped or "+" in line_stripped:
@@ -627,29 +765,9 @@ def parse_report_content(content):
                         {"headers": headers, "rows": table_data}
                     )
                     sections.append(current_section)
-                current_section = {
-                    "title": line_stripped,
-                    "tables": [],
-                    "ai_response": "",
-                }
+                current_section = {"title": line_stripped, "tables": []}
                 table_data = []
                 headers = []
-                in_table = False
-            # AI Response
-            elif "AI Response" in line_stripped:
-                if table_data and headers:
-                    current_section["tables"].append(
-                        {"headers": headers, "rows": table_data}
-                    )
-                    table_data = []
-                    headers = []
-                if current_section.get("tables"):
-                    sections.append(current_section)
-                current_section = {
-                    "title": "AI Recommendations",
-                    "tables": [],
-                    "ai_response": "",
-                }
                 in_table = False
             # Parse table rows
             elif "|" in line_stripped:
@@ -660,15 +778,19 @@ def parse_report_content(content):
                         in_table = True
                     elif in_table:
                         table_data.append(parts)
-            # AI response text
-            elif current_section.get("title") == "AI Recommendations":
-                current_section["ai_response"] += line_stripped + "\n"
 
         # Add last section
         if table_data and headers:
             current_section["tables"].append({"headers": headers, "rows": table_data})
-        if current_section.get("tables") or current_section.get("ai_response"):
+        if current_section["tables"]:
             sections.append(current_section)
+        separator = "=" * 60 + "\n"
+        if ai_response.startswith(separator):
+            ai_response = ai_response[len(separator) :]
+        if ai_response.strip():
+            sections.append(
+                {"title": "AI Recommendations", "ai_response": ai_response.strip()}
+            )
 
     else:
         # Transfer mode parsing (original logic)
@@ -794,7 +916,11 @@ def index() -> Response:
 
 
 def _render_home(
-    *, live_error: Optional[str] = None, team_id: str = "", num_replacements: int = 4
+    *,
+    live_error: Optional[str] = None,
+    team_id: str = "",
+    num_replacements: int = 4,
+    mode: str = "transfer",
 ) -> Response:
     """Render the usual form or an explicit public retry after a live failure."""
     account = account_card()
@@ -806,6 +932,7 @@ def _render_home(
             live_error=live_error,
             team_id=team_id,
             num_replacements=num_replacements,
+            mode=mode,
         )
     )
     return private_account_response(response) if account["enabled"] else response
@@ -819,7 +946,11 @@ def favicon():
 @app.route("/analyze", methods=["POST"])
 def analyze() -> Response:
     mode = request.form.get("mode", "transfer")
-    source = request.form.get("source", "public")
+    source = (
+        request.form.get("wildcard_source", "manual")
+        if mode == "wildcard"
+        else request.form.get("source", "public")
+    )
     team_id = request.form.get("team_id", "").strip()
     num_replacements = request.form.get("num_replacements", 4, type=int)
     team_cost = request.form.get("team_cost", 100.0, type=float)
@@ -827,7 +958,8 @@ def analyze() -> Response:
         mode not in {"transfer", "wildcard"}
         or (mode == "transfer" and source not in {"public", "live"})
         or (mode == "transfer" and not 0 <= num_replacements <= 15)
-        or (mode == "wildcard" and not 0 <= team_cost <= 100)
+        or (mode == "wildcard" and source not in {"manual", "live"})
+        or (mode == "wildcard" and source == "manual" and not 0 <= team_cost <= 100)
     ):
         flash("Check the analysis options and try again.", "warning")
         return redirect(url_for("index"), code=303)
@@ -836,11 +968,17 @@ def analyze() -> Response:
         filename = run_analysis(
             mode, team_id, num_replacements, team_cost, source=source
         )
-    except AccountError as error:
+    except (AccountError, live_wildcard.LiveWildcardUnavailable) as error:
+        message = str(error)
+        if mode == "wildcard":
+            message = message.replace(" or use public picks.", ".").replace(
+                " Use public picks.", ""
+            )
         return _render_home(
-            live_error=str(error),
+            live_error=message,
             team_id=team_id if re.fullmatch(r"[0-9]{1,16}", team_id) else "",
             num_replacements=num_replacements,
+            mode=mode,
         )
     except settings.PublicSquadError as error:
         flash(str(error), "warning")
@@ -890,7 +1028,8 @@ def view_report(filename: str) -> Response:
     free_section, content = free_transfer_report.extract_comparison(content)
     paid_section, content = free_transfer_report.extract_paid_comparison(content)
     chips_section, content = chip_report.extract_chips(content)
-    sections = parse_report_content(content)
+    live_sections, content = live_wildcard_report.extract_comparison(content)
+    sections = live_sections + parse_report_content(content)
     if not public_report:
         sections = [
             section

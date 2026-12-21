@@ -193,6 +193,11 @@ including Free Hit and Wildcard scenarios when the inputs are sufficient.
 Live reports stay in the app's private report
 history. Optional AI commentary uses validated option IDs and football
 projections without sending credentials, entry IDs or account finances.
+
+**Wildcard Mode → Live account** compares holding the editable squad with a
+rest-of-season rebuild and the ratings-based pick using verified selling
+prices. The separate **Manual budget** workflow needs no FPL account or Team
+ID. See [Live Wildcard](docs/LIVE_WILDCARD.md) for the forecast and replay.
 Choose **Public Team ID** for deadline picks and hypothetical individual
 replacements, with an explicit ID or the configured `FPL_TEAM_ID`. Public
 reports show the snapshot details, your team, the requested replacement

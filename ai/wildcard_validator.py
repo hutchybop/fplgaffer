@@ -275,10 +275,11 @@ def format_validated_wildcard_response(squad, total_cost, budget_limit):
                 rating_text = f"{float(player.get('rating', 0.0)):.2f}"
             except Exception:
                 rating_text = "0.00"
+            cost = player.get("now_cost(m)", 0)
+            price = f"£{cost}m" if cost is not None else "market price unavailable"
             lines.append(
                 f"{pos}({idx}/{expected}) {player.get('web_name', '')} "
-                f"({player.get('team_name', '')}, £{player.get('now_cost(m)', 0)}m, "
-                f"{rating_text})"
+                f"({player.get('team_name', '')}, {price}, {rating_text})"
             )
 
     return "\n".join(lines)

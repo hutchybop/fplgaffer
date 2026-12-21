@@ -347,6 +347,246 @@ def test_manual_wildcard_without_entry_or_account(
     assert client.get("/results").headers["Location"] == "/report/Wildcard_report.txt"
 
 
+@pytest.fixture
+def wildcard_upstream(analysis: tuple) -> tuple:
+    _, upstream, _, _ = analysis
+    data = deepcopy(BOOTSTRAP)
+    data["events"] = [
+        {"id": 37, "is_current": True},
+        {"id": 38, "is_next": True, "deadline_time_epoch": int(time.time()) + 600},
+    ]
+    data["teams"].extend(
+        {"id": club, "short_name": f"T{club}", "strength": 3} for club in range(9, 21)
+    )
+    for player in data["elements"]:
+        player["ep_next"] = player["id"] / 2
+    fixtures = []
+    clubs = list(range(1, 21))
+    for week in range(1, 20):
+        for home, away in zip(clubs[:10], reversed(clubs[10:])):
+            for gw, host, visitor in ((week, home, away), (week + 19, away, home)):
+                fixtures.append(
+                    {
+                        "team_h": host,
+                        "team_a": visitor,
+                        "team_h_difficulty": 3,
+                        "team_a_difficulty": 3,
+                        "event": gw,
+                        "finished": gw < 38,
+                        "kickoff_time": "",
+                    }
+                )
+        clubs = [clubs[0], clubs[-1], *clubs[1:-1]]
+    picks = deepcopy(LIVE_PICKS)
+    picks["transfers"]["bank"] = 401
+
+    def upstream_response(method: str, url: str, **kwargs: Any) -> Mock:
+        assert method == "GET"
+        responses = {
+            web.constants.BOOTSTRAP_URL: data,
+            web.constants.FIXTURE_URL: fixtures,
+            LIVE_URL: picks,
+        }
+        return Mock(status_code=200, **{"json.return_value": deepcopy(responses[url])})
+
+    upstream.side_effect = upstream_response
+    return data, picks, fixtures
+
+
+def test_live_wildcard_run_history_privacy_and_optional_ai(
+    analysis: tuple, wildcard_upstream: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, upstream, ai, _ = analysis
+    monkeypatch.setattr(web.constants, "AI_MODEL", "mock-model")
+    ai_client = Mock()
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (True, ai_client))
+    notes = "- Private-account-safe notes\n\n- +2 projected points | minutes risk"
+    ai.side_effect = [notes, RuntimeError(PRIVATE_MARKER), notes]
+    monkeypatch.setattr(
+        web.ratings,
+        "compute_ml_ratings",
+        lambda players, *_: [dict(p, rating=p["id"]) for p in players],
+    )
+    fields = {"mode": "wildcard", "wildcard_source": "live", "team_cost": 500}
+    report = run_report(client, **fields)
+    failed_ai = run_report(client, **fields)
+    for text in (report, failed_ai):
+        for expected in (
+            "Live Wildcard Report - GW 38",
+            "Horizon: GW 38",
+            "Snapshot retrieved:",
+            "UTC",
+            "Current bank: £40.1m",
+            "Total selling prices: £67.5m",
+            "Rebuild budget: £107.6m",
+            "Rest-of-season pick",
+            "Ratings-based pick",
+            "XI points",
+            "vs Hold",
+            "Estimated bank",
+            "<td>Keep</td>",
+            "<td>Out</td>",
+            "<td>In</td>",
+            "TOP GOALKEEPERS",
+            "TOP DEFENDERS",
+            "TOP MIDFIELDERS",
+            "TOP FORWARDS",
+            "AI Model: mock-model",
+        ):
+            assert expected in text
+        assert "Verified selling prices" not in text
+        assert PRIVATE_MARKER not in text and str(LIVE_ENTRY) not in text
+        cards = re.findall(r'<h4 class="mb-0">\s*(.*?)\s*</h4>', text)
+        assert cards[-1] == "🤖 AI Recommendations"
+        summary = text.split("Fixed-squad comparison", 1)[1].split("</table>", 1)[0]
+        assert "<p " not in summary
+        assert "AI Model:" not in text.split("🤖 AI Recommendations", 1)[0]
+    score_table = r"<caption>Projected XI points[^<]*</caption>.*?</table>"
+    assert (
+        re.search(score_table, report, re.S)[0]
+        == re.search(score_table, failed_ai, re.S)[0]
+    )
+    manual = run_report(
+        client, mode="wildcard", wildcard_source="manual", team_cost=100
+    )
+    for text in (manual, report):
+        card = text.split("🤖 AI Recommendations", 1)[1]
+        assert '<pre class="mb-0">AI Model: mock-model\nTotal cost:' in card
+        for heading in ("\nSquad:", "\nDiagnostics:", "\nTop excluded candidates:"):
+            assert heading in card
+        assert f"AI Notes:\n{notes}" in card
+    assert "AI Notes:\nAI explanation unavailable" in failed_ai
+    live_input, prompt, client_for_live, _ = ai.call_args_list[0].args
+    manual_input, manual_prompt, _, _ = ai.call_args_list[2].args
+    assert prompt == manual_prompt
+    assert client_for_live is ai_client.with_options.return_value
+    payload = json.loads(live_input)
+    manual_payload = json.loads(manual_input)
+    assert payload.keys() == manual_payload.keys()
+    assert payload["budget_limit"] is None and manual_payload["budget_limit"] == 100
+    assert payload["diagnostics"]["total_cost"] is None
+    assert payload["diagnostics"]["budget_left"] is None
+    assert payload["diagnostics"]["objective_score"] > 0
+    assert len(payload["selected_squad"]) == 15
+    market = {p["id"]: p["now_cost"] / 10 for p in wildcard_upstream[0]["elements"]}
+    assert all(
+        player.keys() == manual_payload["selected_squad"][0].keys()
+        and player["cost"] == market[player["id"]]
+        for player in payload["selected_squad"]
+    )
+    assert payload["top_excluded"]
+    assert all(
+        private not in live_input
+        for private in (str(LIVE_ENTRY), ACCESS, PRIVATE_MARKER)
+    )
+    assert [call.args[1] for call in upstream.call_args_list].count(LIVE_URL) == 2
+    history = client.get("/").text
+    assert "Live Wildcard Report - GW 38 (Run 2)" in history
+    assert (
+        f"AI Notes:\n{notes}"
+        in client.get("/report/Live_Wildcard_GW_38_report.txt").text
+    )
+
+
+def test_archived_live_wildcard_uses_updated_cards(
+    analysis: tuple, tmp_path: Path
+) -> None:
+    client, _, _, _ = analysis
+    folder = tmp_path / "reports"
+    folder.mkdir()
+    report = folder / "Live_Wildcard_GW_38_report.txt"
+    report.write_text(
+        "Fixed-squad comparison\nOld forecast explanation.\n"
+        "Projected XI points before captaincy and autosubs\nHold\t20\t0\t£1.0m\n\n"
+        "Ratings-based pick\nAI Model: old-model. AI Notes: Archived notes.\n"
+        "Squad and proposed moves\nKeep\tPlayer\tMID\tClub\t—\n\n"
+        "Verified selling prices\nVerified selling prices\n"
+        "Player\tMID\tClub\t£7.0m\n\n"
+        "WILDCARD MODE\nTOP FORWARDS\n| Name | Pos |\n| Fixture | FWD |\n",
+        encoding="utf-8",
+    )
+    html = client.get(f"/report/{report.name}").text
+    before_ai, ai_card = html.split("🤖 AI Recommendations")
+    assert "Old forecast explanation." not in html
+    assert "Verified selling prices" not in html
+    assert "£7.0m" not in html
+    assert "<td>Fixture</td>" in before_ai
+    assert "Archived notes." not in before_ai
+    assert "AI Model: old-model\nAI Notes:\nArchived notes." in ai_card
+
+
+@pytest.mark.parametrize("failure", ["finances", "deadline", "access"])
+def test_live_wildcard_offers_explicit_manual_retry(
+    analysis: tuple, wildcard_upstream: tuple, tmp_path: Path, failure: str
+) -> None:
+    client, upstream, ai, account = analysis
+    data, picks, _ = wildcard_upstream
+    if failure == "finances":
+        picks["picks"][0].pop("selling_price")
+    elif failure == "deadline":
+        data["events"][1].update(is_next=False, finished=True)
+    else:
+        account.collection.update_one(
+            {"_id": ACCOUNT_ID}, {"$set": {"connection.expires_at": 1}}
+        )
+    fields = {"mode": "wildcard", "wildcard_source": "live"}
+    response = client.post("/analyze", data=fields)
+    assert response.status_code == 200 and "Run with manual budget" in response.text
+    assert 'value="wildcard" selected' in response.text
+    assert 'value="manual" selected' in response.text
+    assert not (tmp_path / "reports").exists()
+    ai.assert_not_called()
+    upstream.reset_mock()
+    report = run_report(
+        client, mode="wildcard", wildcard_source="manual", team_cost=99.5
+    )
+    assert "Manual Wildcard budget" in report
+    assert all(call.args[1] != LIVE_URL for call in upstream.call_args_list)
+
+
+def test_missing_fixtures_keep_live_ratings_available_without_ai(
+    analysis: tuple, wildcard_upstream: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, _, _ = analysis
+    _, _, fixtures = wildcard_upstream
+    fixtures.pop()
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (False, None))
+    report = run_report(client, mode="wildcard", wildcard_source="live")
+    assert (
+        "Full-season comparison unavailable: The season fixture list is incomplete"
+        in report
+    )
+    assert "AI Model: disabled (no API key)" in report
+    assert "<caption>Squad and proposed moves</caption>" in report
+
+
+def test_live_wildcard_projects_from_next_deadline_through_gw38(
+    analysis: tuple, wildcard_upstream: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, _, _ = analysis
+    data, _, fixtures = wildcard_upstream
+    deadline = data["events"][1]["deadline_time_epoch"]
+    data["events"] = [
+        {
+            "id": week,
+            "finished": week == 1,
+            "is_next": week == 2,
+            "deadline_time_epoch": deadline,
+        }
+        for week in range(1, 39)
+    ]
+    for fixture in fixtures:
+        fixture["finished"] = fixture["event"] == 1
+    monkeypatch.setattr(web.settings, "ai_client", lambda: (False, None))
+    report = run_report(client, mode="wildcard", wildcard_source="live")
+    assert "Horizon: GW 2–38" in report
+    assert "Rest-of-season pick:" not in report  # No solver failure notice.
+    assert "Full-season comparison unavailable" not in report
+    assert (
+        "<caption>Projected XI points before captaincy and autosubs</caption>" in report
+    )
+
+
 def test_public_report_with_ai_disabled_and_history(
     analysis: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
