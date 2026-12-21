@@ -5,7 +5,7 @@ This document tracks the development history of the FPLGaffer project through di
 ---
 
 ## Session 18 
-### Monday December 21st
+### Monday December 21st 
 <br>
 
 **Summary:** This session expanded connected-account functionality with live squad, lineup, transfer, and chip advice, while adding grounded AI commentary, wildcard planning and optimization, and forecast backtesting. It also refactored weekly and wildcard analysis and report history, alongside related documentation, deployment, and UI updates.
