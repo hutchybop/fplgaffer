@@ -1,5 +1,5 @@
 from collections import Counter
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 from models.lineup import MIN_STARTERS, SQUAD_COUNTS
 
@@ -38,15 +38,22 @@ def _objective_score(player):
     return rating + (1.2 * ep_next) + (0.8 * form) + (0.3 * points_per_game)
 
 
+def _club(player: dict) -> Union[int, str]:
+    return player.get("team_id", player.get("team_name", ""))
+
+
 def _solve_wildcard(
-    players: list, budget_limit: float, min_spend: float, weeks: tuple = ()
+    players: list,
+    budget_units: int,
+    min_spend_units: int,
+    weeks: tuple = (),
+    *,
+    time_limit: Optional[int] = None,
+    club_cap: int = 3,
 ) -> Optional[dict]:
     """Solve a single wildcard optimization run with a spend floor."""
     if not players:
         return None
-
-    budget_units = int(round(_safe_float(budget_limit) * 10))
-    min_spend_units = int(round(max(0.0, _safe_float(min_spend)) * 10))
 
     problem = LpProblem("wildcard_squad", LpMaximize)
 
@@ -58,7 +65,10 @@ def _solve_wildcard(
     if weeks:
         # Optimize a fresh legal XI each week from the same 15-player squad.
         starting_points = []
-        for week, scores in enumerate(weeks):
+        # A fresh XI can be picked independently. Identical weeks can share
+        # variables without changing the objective or its feasible squads.
+        score_vectors = Counter(tuple(scores[pid] for pid in x) for scores in weeks)
+        for week, (scores, occurrences) in enumerate(score_vectors.items()):
             starters = {pid: LpVariable(f"xi_{week}_{pid}", cat=LpBinary) for pid in x}
             problem += lpSum(starters.values()) == 11
             for pid in x:
@@ -68,7 +78,9 @@ def _solve_wildcard(
                 problem += count >= minimum
                 if pos == "GKP":
                     problem += count == 1
-            starting_points.extend(starters[pid] * scores[pid] for pid in x)
+            starting_points.extend(
+                starters[pid] * score * occurrences for pid, score in zip(x, scores)
+            )
         problem += lpSum(starting_points)
     else:
         problem += lpSum(x[p["id"]] * p["objective_score"] for p in players)
@@ -80,11 +92,11 @@ def _solve_wildcard(
             lpSum(x[p["id"]] for p in players if p.get("pos") == pos) == expected_count
         )
 
-    teams = sorted({p.get("team_name", "") for p in players})
+    teams = sorted({_club(p) for p in players})
     for team in teams:
         if not team:
             continue
-        problem += lpSum(x[p["id"]] for p in players if p.get("team_name") == team) <= 3
+        problem += lpSum(x[p["id"]] for p in players if _club(p) == team) <= club_cap
 
     problem += lpSum(x[p["id"]] * p["cost_units"] for p in players) <= budget_units
     if min_spend_units > 0:
@@ -92,10 +104,10 @@ def _solve_wildcard(
             lpSum(x[p["id"]] * p["cost_units"] for p in players) >= min_spend_units
         )
 
-    solver = PULP_CBC_CMD(msg=False, timeLimit=4) if weeks else PULP_CBC_CMD(msg=False)
+    solver = PULP_CBC_CMD(msg=False, timeLimit=time_limit)
     status_code = problem.solve(solver)
     status = LpStatus.get(status_code, "Unknown")
-    if status != "Optimal" or (weeks and problem.sol_status != LpSolutionOptimal):
+    if status != "Optimal" or problem.sol_status != LpSolutionOptimal:
         return None
 
     selected = [p for p in players if x[p["id"]].value() == 1]
@@ -105,7 +117,7 @@ def _solve_wildcard(
     return {
         "squad": selected,
         "total_cost": total_cost,
-        "budget_left": round(_safe_float(budget_limit) - total_cost, 1),
+        "budget_left": round(budget_units / 10 - total_cost, 1),
         "objective_score": total_objective,
         "min_spend_used": round(min_spend_units / 10.0, 1),
     }
@@ -118,18 +130,45 @@ def optimize_chip_squad(
     if not HAS_PULP or len(players) < 15:
         return None
     try:
-        result = _solve_wildcard(players, budget_units / 10, 0, week_scores)
+        result = _solve_wildcard(players, budget_units, 0, week_scores, time_limit=4)
     except PulpSolverError:
         return None
     return tuple(p["id"] for p in result["squad"]) if result else None
 
 
-def _exclusion_reason(player, selected, selected_team_counts):
+def optimize_live_squad(
+    players: list, budget_units: int, club_cap: int, week_scores: tuple = ()
+) -> Optional[dict]:
+    """Return a proven optimum for weekly XI points or the existing ratings mix."""
+    if not HAS_PULP or len(players) < 15:
+        return None
+    prepared = [
+        dict(player, objective_score=_objective_score(player)) for player in players
+    ]
+    try:
+        result = _solve_wildcard(
+            prepared,
+            budget_units,
+            0,
+            week_scores,
+            time_limit=8 if week_scores else 2,
+            club_cap=club_cap,
+        )
+    except PulpSolverError:
+        return None
+    if result and not week_scores:
+        result["top_excluded"] = _top_excluded(
+            prepared, result["squad"], club_cap=club_cap
+        )
+    return result
+
+
+def _exclusion_reason(player, selected, selected_team_counts, club_cap):
     """Heuristic reason why an excluded player is not in selected squad."""
     team = player.get("team_name", "")
     pos = player.get("pos", "")
 
-    if selected_team_counts.get(team, 0) >= 3:
+    if selected_team_counts.get(_club(player), 0) >= club_cap:
         return f"team cap reached for {team}"
 
     selected_same_pos = [p for p in selected if p.get("pos") == pos]
@@ -141,10 +180,10 @@ def _exclusion_reason(player, selected, selected_team_counts):
     return "excluded by combined budget/formation constraints"
 
 
-def _top_excluded(players, selected, count=5):
+def _top_excluded(players, selected, count=5, *, club_cap=3):
     """Return top excluded players by objective score with heuristic reasons."""
     selected_ids = {p["id"] for p in selected}
-    selected_team_counts = Counter(p.get("team_name", "") for p in selected)
+    selected_team_counts = Counter(_club(p) for p in selected)
 
     excluded = [p for p in players if p["id"] not in selected_ids]
     excluded.sort(key=lambda p: p.get("objective_score", 0.0), reverse=True)
@@ -159,7 +198,9 @@ def _top_excluded(players, selected, count=5):
                 "cost": player.get("now_cost(m)", 0.0),
                 "rating": round(_safe_float(player.get("rating", 0.0)), 2),
                 "objective_score": round(player.get("objective_score", 0.0), 2),
-                "reason": _exclusion_reason(player, selected, selected_team_counts),
+                "reason": _exclusion_reason(
+                    player, selected, selected_team_counts, club_cap
+                ),
             }
         )
     return top
@@ -210,10 +251,11 @@ def optimize_wildcard_squad(wildcard_pool, budget_limit, min_spend_gap=2.0):
     budget_limit = _safe_float(budget_limit)
     min_spend_floor = max(0.0, budget_limit - _safe_float(min_spend_gap))
 
-    best = _solve_wildcard(players, budget_limit, min_spend_floor)
+    budget_units = round(budget_limit * 10)
+    best = _solve_wildcard(players, budget_units, round(min_spend_floor * 10))
 
     if not best:
-        relaxed = _solve_wildcard(players, budget_limit, 0.0)
+        relaxed = _solve_wildcard(players, budget_units, 0)
         if not relaxed:
             return {
                 "valid": False,
@@ -227,7 +269,7 @@ def optimize_wildcard_squad(wildcard_pool, budget_limit, min_spend_gap=2.0):
 
     if best["budget_left"] > 4.0:
         tighter_floor = max(0.0, budget_limit - 1.5)
-        tighter = _solve_wildcard(players, budget_limit, tighter_floor)
+        tighter = _solve_wildcard(players, budget_units, round(tighter_floor * 10))
         if tighter:
             best = tighter
             best["fallback"] = "tightened_spend_floor"
@@ -271,9 +313,11 @@ def format_optimizer_diagnostics(result, budget_limit):
         lines.append("")
         lines.append("Top excluded candidates:")
         for idx, player in enumerate(top_excluded, start=1):
+            cost = player["cost"]
+            price = f"£{cost}m" if cost is not None else "market price unavailable"
             lines.append(
                 f"{idx}. {player['name']} ({player['pos']}, {player['team']}, "
-                f"£{player['cost']}m, {player['rating']:.2f}) - {player['reason']}"
+                f"{price}, {player['rating']:.2f}) - {player['reason']}"
             )
 
     return "\n".join(lines)
